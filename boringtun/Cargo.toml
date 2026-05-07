@@ -23,6 +23,7 @@ parking_lot = "0.12"
 portable-atomic = { version = "1.13.1", features = ["fallback"] }
 tracing = "0.1.40"
 ring = "0.17"
+subtle = "2.6"
 x25519-dalek = { version = "2.0.1", features = [
     "reusable_secrets",
     "static_secrets",
