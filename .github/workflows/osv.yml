@@ -1,9 +1,15 @@
 # Known vulnerabilities in the Rust dependencies (Cargo.lock), checked against the OSV
 # database (osv.dev) with the official OSV-Scanner image (pinned version, nothing to build).
-# Manual only: Actions tab → "Vulnerabilities (OSV-Scanner)" → Run workflow.
+# Runs automatically (pushes to master, pull requests, and weekly for new advisories) and can
+# also be started by hand. The repository is public, so these runs cost nothing.
 name: Vulnerabilities (OSV-Scanner)
 
 on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
   workflow_dispatch:
 
 permissions:
