@@ -18,8 +18,9 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 
 - Edition 2021, `publish = false`, version `0.8.0-oxiwg.N`. Releases are git tags `v<version>`.
 - The "Checks" workflow runs only when started by hand.
-- Added an automatic OSV-Scanner workflow (pushes to `master`, pull requests, weekly) (official image `ghcr.io/google/osv-scanner`, pinned), with
-  accepted advisories in `osv-scanner.toml`, like OxiWG.
+- Added an OSV-Scanner workflow (official image `ghcr.io/google/osv-scanner`, pinned) that runs
+  on pushes to `master`, on pull requests and weekly. Accepted advisories live in
+  `osv-scanner.toml`, like in OxiWG.
 
 ## Rules for following upstream
 
