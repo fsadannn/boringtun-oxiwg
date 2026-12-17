@@ -249,21 +249,27 @@ impl Tunn {
     /// Size of dst should be at least src.len() + 32, and no less than 148 bytes.
     pub fn encapsulate<'a>(&mut self, src: &[u8], dst: &'a mut [u8]) -> TunnResult<'a> {
         let current = self.current;
-        if let Some(ref session) = self.sessions[current % N_SESSIONS] {
-            // Send the packet using an established session
-            let packet = session.format_packet_data(src, dst);
+        // Encrypt into dst using the current session, if any. We keep only
+        // the resulting length so the borrow on dst is released here, which
+        // lets us reuse dst for a fresh handshake on the exhausted-session
+        // path below.
+        let written = self.sessions[current % N_SESSIONS]
+            .as_ref()
+            .and_then(|session| session.format_packet_data(src, dst).map(|p| p.len()));
+        if let Some(written) = written {
             self.timer_tick(TimerName::TimeLastPacketSent);
             // Exclude Keepalive packets from timer update.
             if !src.is_empty() {
                 self.timer_tick(TimerName::TimeLastDataPacketSent);
             }
             self.tx_bytes += src.len();
-            return TunnResult::WriteToNetwork(packet);
+            return TunnResult::WriteToNetwork(&mut dst[..written]);
         }
 
-        // If there is no session, queue the packet for future retry
+        // Either no session is established or the current session has
+        // exhausted its REJECT_AFTER_MESSAGES nonce budget. Either way,
+        // queue the packet and trigger a fresh handshake.
         self.queue_packet(src);
-        // Initiate a new handshake if none is in progress
         self.format_handshake_initiation(dst, false)
     }
 
@@ -353,7 +359,11 @@ impl Tunn {
 
         let session = self.handshake.receive_handshake_response(p)?;
 
-        let keepalive_packet = session.format_packet_data(&[], dst);
+        // A freshly established session always has counter 0, well below
+        // REJECT_AFTER_MESSAGES, so format_packet_data must succeed here.
+        let keepalive_packet = session
+            .format_packet_data(&[], dst)
+            .expect("freshly established session must accept the keepalive");
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
@@ -689,6 +699,49 @@ mod tests {
         assert!(matches!(packet, Packet::HandshakeInit(_)));
     }
 
+    fn set_current_sending_counter(tun: &Tunn, counter: u64) {
+        tun.sessions[tun.current % N_SESSIONS]
+            .as_ref()
+            .expect("a session is established")
+            .set_sending_counter(counter);
+    }
+
+    #[test]
+    fn rekey_after_messages_starts_a_handshake_on_either_side() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        assert!(matches!(their_tun.update_timers(&mut []), TunnResult::Done));
+
+        // The responder rekeys too, not only the initiator
+        for tun in [&mut their_tun, &mut my_tun] {
+            set_current_sending_counter(tun, session::REKEY_AFTER_MESSAGES);
+            let mut dst = vec![0u8; 2048];
+            let TunnResult::WriteToNetwork(out) = tun.update_timers(&mut dst) else {
+                panic!("expected a handshake initiation");
+            };
+            assert!(matches!(
+                Tunn::parse_incoming_packet(out),
+                Ok(Packet::HandshakeInit(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn exhausted_session_queues_the_packet_and_starts_a_handshake() {
+        let (mut my_tun, _their_tun) = create_two_tuns_and_handshake();
+        set_current_sending_counter(&my_tun, session::REJECT_AFTER_MESSAGES);
+
+        let mut dst = vec![0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        let TunnResult::WriteToNetwork(out) = my_tun.encapsulate(&packet, &mut dst) else {
+            panic!("expected a handshake initiation");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(out),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        assert_eq!(my_tun.packet_queue.len(), 1);
+    }
+
     #[test]
     fn create_two_tunnels_linked_to_eachother() {
         let (_my_tun, _their_tun) = create_two_tuns();
@@ -727,6 +780,42 @@ mod tests {
         // Time has not yet advanced so their is nothing to do
         assert!(matches!(my_tun.update_timers(&mut []), TunnResult::Done));
         assert!(matches!(their_tun.update_timers(&mut []), TunnResult::Done));
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn persistent_keepalive_starts_immediately() {
+        let my_secret_key = x25519::StaticSecret::random_from_rng(OsRng);
+        let my_public_key = x25519::PublicKey::from(&my_secret_key);
+        let their_secret_key = x25519::StaticSecret::random_from_rng(OsRng);
+        let their_public_key = x25519::PublicKey::from(&their_secret_key);
+        let mut my_tun = Tunn::new(my_secret_key, their_public_key, None, Some(25), 1, None);
+        let mut their_tun = Tunn::new(their_secret_key, my_public_key, None, None, 2, None);
+        let mut dst = [0; 148];
+
+        let TunnResult::WriteToNetwork(init) = my_tun.update_timers(&mut dst) else {
+            panic!("expected the first timer update to initiate a handshake");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(init),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        let response = create_handshake_response(&mut their_tun, init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &response);
+        parse_keepalive(&mut their_tun, &keepalive);
+
+        mock_instant::MockClock::advance(Duration::from_secs(24));
+        assert!(matches!(my_tun.update_timers(&mut dst), TunnResult::Done));
+
+        mock_instant::MockClock::advance(Duration::from_secs(1));
+        let TunnResult::WriteToNetwork(keepalive) = my_tun.update_timers(&mut dst) else {
+            panic!("expected a keepalive after the configured interval");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(keepalive),
+            Ok(Packet::PacketData(_))
+        ));
+        parse_keepalive(&mut their_tun, keepalive);
     }
 
     #[test]

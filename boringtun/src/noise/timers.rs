@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::errors::WireGuardError;
-use crate::noise::{Tunn, TunnResult};
+use crate::noise::session::REKEY_AFTER_MESSAGES;
+use crate::noise::{Tunn, TunnResult, N_SESSIONS};
 use std::mem;
 use std::ops::{Index, IndexMut};
 
@@ -41,8 +42,6 @@ pub enum TimerName {
     TimeLastDataPacketSent,
     /// Time we last received a cookie
     TimeCookieReceived,
-    /// Time we last sent persistent keepalive
-    TimePersistentKeepalive,
     Top,
 }
 
@@ -61,6 +60,7 @@ pub struct Timers {
     /// Did we send data without hearing back?
     want_handshake: bool,
     persistent_keepalive: usize,
+    last_persistent_keepalive: Option<Duration>,
     /// Should this timer call reset rr function (if not a shared rr instance)
     pub(super) should_reset_rr: bool,
 }
@@ -75,6 +75,7 @@ impl Timers {
             want_keepalive: Default::default(),
             want_handshake: Default::default(),
             persistent_keepalive: usize::from(persistent_keepalive.unwrap_or(0)),
+            last_persistent_keepalive: None,
             should_reset_rr: reset_rr,
         }
     }
@@ -92,6 +93,7 @@ impl Timers {
         }
         self.want_handshake = false;
         self.want_keepalive = false;
+        self.last_persistent_keepalive = Some(now);
     }
 }
 
@@ -235,6 +237,17 @@ impl Tunn {
                     handshake_initiation_required = true;
                 }
             } else {
+                // Like wireguard-go, either side starts a new handshake once the current
+                // session has sent REKEY_AFTER_MESSAGES packets, long before the nonce
+                // budget (REJECT_AFTER_MESSAGES) runs out.
+                if self.sessions[self.current % N_SESSIONS]
+                    .as_ref()
+                    .is_some_and(|s| s.sending_counter() >= REKEY_AFTER_MESSAGES)
+                {
+                    tracing::debug!("HANDSHAKE(REKEY_AFTER_MESSAGES)");
+                    handshake_initiation_required = true;
+                }
+
                 if self.timers.is_initiator() {
                     // After sending a packet, if the sender was the original initiator
                     // of the handshake and if the current session key is REKEY_AFTER_TIME
@@ -289,11 +302,12 @@ impl Tunn {
 
                     // Persistent KEEPALIVE
                     if persistent_keepalive > 0
-                        && (now - self.timers[TimePersistentKeepalive]
-                            >= Duration::from_secs(persistent_keepalive as _))
+                        && self.timers.last_persistent_keepalive.is_none_or(|last| {
+                            now - last >= Duration::from_secs(persistent_keepalive as _)
+                        })
                     {
                         tracing::debug!("KEEPALIVE(PERSISTENT_KEEPALIVE)");
-                        self.timer_tick(TimePersistentKeepalive);
+                        self.timers.last_persistent_keepalive = Some(now);
                         keepalive_required = true;
                     }
                 }
