@@ -30,6 +30,8 @@ cargo test --features mock-instant
 ```
 
 The "Checks" workflow runs the same on Linux, macOS and Windows when started by hand.
+"Vulnerabilities (OSV-Scanner)" checks `Cargo.lock` against osv.dev, also by hand; accepted
+advisories, each with its reason, live in `osv-scanner.toml`.
 
 ## License
 
