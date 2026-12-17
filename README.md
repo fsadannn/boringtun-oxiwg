@@ -13,7 +13,7 @@ the fork follows upstream.
 
 ```toml
 [dependencies]
-boringtun = { git = "https://github.com/fsadannn/boringtun-oxiwg", tag = "v0.8.0-oxiwg.1" }
+boringtun = { git = "https://github.com/fsadannn/boringtun-oxiwg", tag = "v0.8.0-oxiwg.2" }
 ```
 
 The crate is not published to crates.io.
