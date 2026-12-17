@@ -5,6 +5,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-oxiwg.1] - fork of cloudflare/boringtun
+
+### Removed
+- `boringtun-cli`, the `device`, `ffi-bindings` and `jni-bindings` features and their code
+- `staticlib` and `cdylib` crate types
+- dependencies used only by the removed code
+
+### Changed
+- edition 2021; not published to crates.io (`publish = false`)
+
 ## [0.7.1] - 2026-05-01
 
 ### Security
