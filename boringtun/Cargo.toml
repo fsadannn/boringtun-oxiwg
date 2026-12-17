@@ -1,7 +1,7 @@
 [package]
 name = "boringtun"
 description = "The WireGuard® protocol core (noise, sessions, timers) of BoringTun, trimmed for OxiWG"
-version = "0.8.0-oxiwg.1"
+version = "0.8.0-oxiwg.2"
 authors = [
     "Noah Kennedy <nkennedy@cloudflare.com>",
     "Andy Grover <agrover@cloudflare.com>",
@@ -23,6 +23,7 @@ parking_lot = "0.12"
 portable-atomic = { version = "1.13.1", features = ["fallback"] }
 tracing = "0.1.40"
 ring = "0.17"
+subtle = "2.6"
 x25519-dalek = { version = "2.0.1", features = [
     "reusable_secrets",
     "static_secrets",
