@@ -180,6 +180,9 @@ struct Tai64N {
     nano: u32,
 }
 
+/// Low bits of the timestamp's nanoseconds that are zeroed (2^24 ns, about 16.8 ms)
+const TIMESTAMP_WHITENER_MASK: u32 = (1 << 24) - 1;
+
 #[derive(Debug)]
 /// This struct computes a [Tai64N](https://cr.yp.to/libtai/tai64.html) timestamp from current system time
 struct TimeStamper {
@@ -204,7 +207,11 @@ impl TimeStamper {
         let mut ext_stamp = [0u8; 12];
         let stamp = Instant::now().duration_since(self.instant_at_start) + self.duration_at_start;
         ext_stamp[0..8].copy_from_slice(&(stamp.as_secs() + TAI64_BASE).to_be_bytes());
-        ext_stamp[8..12].copy_from_slice(&stamp.subsec_nanos().to_be_bytes());
+        // Round the nanoseconds down to a multiple of 2^24 ns (~16.8 ms), like Linux and
+        // wireguard-go, so the timestamp is not a precise clock readable by anyone who can
+        // decrypt it. It still increases between initiations, which are seconds apart.
+        let nanos = stamp.subsec_nanos() & !TIMESTAMP_WHITENER_MASK;
+        ext_stamp[8..12].copy_from_slice(&nanos.to_be_bytes());
         ext_stamp
     }
 }
@@ -958,6 +965,17 @@ mod tests {
 
         aead_chacha20_open(&mut [], &key, counter, &encrypted_nothing, &aad)
             .expect("Should open what we just sealed");
+    }
+
+    #[test]
+    fn timestamp_nanoseconds_are_rounded() {
+        let stamper = TimeStamper::new();
+        for _ in 0..100 {
+            let stamp = stamper.stamp();
+            let nanos = u32::from_be_bytes(stamp[8..12].try_into().unwrap());
+            assert_eq!(nanos & TIMESTAMP_WHITENER_MASK, 0);
+            assert!(nanos < 1_000_000_000);
+        }
     }
 
     /// The identity point and the small order points of Curve25519
