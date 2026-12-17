@@ -1,0 +1,34 @@
+# Known vulnerabilities in the Rust dependencies (Cargo.lock), checked against the OSV
+# database (osv.dev) with the official OSV-Scanner image (pinned version, nothing to build).
+# Runs automatically (pushes to master, pull requests, and weekly for new advisories) and can
+# also be started by hand. The repository is public, so these runs cost nothing.
+name: Vulnerabilities (OSV-Scanner)
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  osv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Scan
+        # Accepted advisories (with reasons) live in osv-scanner.toml.
+        # Exits with 1 when something new is found, which fails the run; the report goes to the
+        # run's summary either way.
+        run: |
+          set -o pipefail
+          docker run --rm -v "$PWD:/src:ro" ghcr.io/google/osv-scanner:v2.8.0 \
+            scan source --config /src/osv-scanner.toml --lockfile /src/Cargo.lock --format markdown | tee report.md
+      - name: Report
+        if: always()
+        run: |
+          if [ -s report.md ]; then cat report.md >> "$GITHUB_STEP_SUMMARY"; fi
