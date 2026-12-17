@@ -699,6 +699,49 @@ mod tests {
         assert!(matches!(packet, Packet::HandshakeInit(_)));
     }
 
+    fn set_current_sending_counter(tun: &Tunn, counter: u64) {
+        tun.sessions[tun.current % N_SESSIONS]
+            .as_ref()
+            .expect("a session is established")
+            .set_sending_counter(counter);
+    }
+
+    #[test]
+    fn rekey_after_messages_starts_a_handshake_on_either_side() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        assert!(matches!(their_tun.update_timers(&mut []), TunnResult::Done));
+
+        // The responder rekeys too, not only the initiator
+        for tun in [&mut their_tun, &mut my_tun] {
+            set_current_sending_counter(tun, session::REKEY_AFTER_MESSAGES);
+            let mut dst = vec![0u8; 2048];
+            let TunnResult::WriteToNetwork(out) = tun.update_timers(&mut dst) else {
+                panic!("expected a handshake initiation");
+            };
+            assert!(matches!(
+                Tunn::parse_incoming_packet(out),
+                Ok(Packet::HandshakeInit(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn exhausted_session_queues_the_packet_and_starts_a_handshake() {
+        let (mut my_tun, _their_tun) = create_two_tuns_and_handshake();
+        set_current_sending_counter(&my_tun, session::REJECT_AFTER_MESSAGES);
+
+        let mut dst = vec![0u8; 2048];
+        let packet = create_ipv4_udp_packet();
+        let TunnResult::WriteToNetwork(out) = my_tun.encapsulate(&packet, &mut dst) else {
+            panic!("expected a handshake initiation");
+        };
+        assert!(matches!(
+            Tunn::parse_incoming_packet(out),
+            Ok(Packet::HandshakeInit(_))
+        ));
+        assert_eq!(my_tun.packet_queue.len(), 1);
+    }
+
     #[test]
     fn create_two_tunnels_linked_to_eachother() {
         let (_my_tun, _their_tun) = create_two_tuns();

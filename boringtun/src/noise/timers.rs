@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 use super::errors::WireGuardError;
-use crate::noise::{Tunn, TunnResult};
+use crate::noise::session::REKEY_AFTER_MESSAGES;
+use crate::noise::{Tunn, TunnResult, N_SESSIONS};
 use std::mem;
 use std::ops::{Index, IndexMut};
 
@@ -236,6 +237,17 @@ impl Tunn {
                     handshake_initiation_required = true;
                 }
             } else {
+                // Like wireguard-go, either side starts a new handshake once the current
+                // session has sent REKEY_AFTER_MESSAGES packets, long before the nonce
+                // budget (REJECT_AFTER_MESSAGES) runs out.
+                if self.sessions[self.current % N_SESSIONS]
+                    .as_ref()
+                    .is_some_and(|s| s.sending_counter() >= REKEY_AFTER_MESSAGES)
+                {
+                    tracing::debug!("HANDSHAKE(REKEY_AFTER_MESSAGES)");
+                    handshake_initiation_required = true;
+                }
+
                 if self.timers.is_initiator() {
                     // After sending a packet, if the sender was the original initiator
                     // of the handshake and if the current session key is REKEY_AFTER_TIME
