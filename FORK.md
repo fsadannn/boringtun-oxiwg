@@ -21,6 +21,9 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 - Added an OSV-Scanner workflow (official image `ghcr.io/google/osv-scanner`, pinned) that runs
   on pushes to `master`, on pull requests and weekly. Accepted advisories live in
   `osv-scanner.toml`, like in OxiWG.
+- Added a Gitleaks workflow (official image `ghcr.io/gitleaks/gitleaks`, pinned) over the whole
+  history, on pushes to `master` and pull requests. `.gitleaks.toml` allowlists the RFC 7539 test
+  vectors in an old upstream file.
 
 ## Rules for following upstream
 

@@ -1,0 +1,28 @@
+# Secrets accidentally committed anywhere in the history, found with the official Gitleaks
+# image (pinned version, nothing to build). Runs on pushes to master and on pull requests;
+# can also be started by hand. Allowlisted false positives live in .gitleaks.toml.
+name: Secrets (Gitleaks)
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # whole history
+      - name: Scan
+        # Runs as the checkout's owner so git accepts the mounted repository.
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --config /repo/.gitleaks.toml --redact --no-banner --verbose
