@@ -1,0 +1,9 @@
+# Gitleaks settings, read by the Secrets (Gitleaks) workflow (.github/workflows/gitleaks.yml).
+# Every allowlist entry says why the match is not a secret.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public ChaCha20-Poly1305 test vectors (RFC 7539) in an old upstream file, deleted long before the fork"
+paths = ['''^src/crypto/chacha20poly1305/tests\.rs$''']

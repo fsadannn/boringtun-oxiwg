@@ -33,6 +33,8 @@ The "Checks" workflow runs the same on Linux, macOS and Windows when started by 
 "Vulnerabilities (OSV-Scanner)" checks `Cargo.lock` against osv.dev automatically (pushes to
 `master`, pull requests, and every Monday); accepted
 advisories, each with its reason, live in `osv-scanner.toml`.
+"Secrets (Gitleaks)" scans the whole git history for committed secrets on pushes to `master`
+and pull requests; allowlisted false positives live in `.gitleaks.toml`.
 
 ## License
 
