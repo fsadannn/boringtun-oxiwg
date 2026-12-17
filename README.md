@@ -36,6 +36,12 @@ advisories, each with its reason, live in `osv-scanner.toml`.
 "Secrets (Gitleaks)" scans the whole git history for committed secrets on pushes to `master`
 and pull requests; allowlisted false positives live in `.gitleaks.toml`.
 
+## Releasing
+
+1. Bump `version` in `boringtun/Cargo.toml` and add a `## [<version>]` section to `CHANGELOG.md`.
+2. After the merge, run the "Release" workflow (Actions tab) on the merge commit. It creates the
+   tag `v<version>` and a GitHub release with that CHANGELOG section as notes.
+
 ## License
 
 BSD 3-Clause, like upstream. See [LICENSE.md](LICENSE.md); the Cloudflare copyright notice

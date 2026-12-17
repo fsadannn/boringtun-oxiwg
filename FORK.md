@@ -16,7 +16,8 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 
 ## Changed
 
-- Edition 2021, `publish = false`, version `0.8.0-oxiwg.N`. Releases are git tags `v<version>`.
+- Edition 2021, `publish = false`, version `0.8.0-oxiwg.N`. Releases are git tags `v<version>`, made
+  with the manual "Release" workflow (bump the version and add its CHANGELOG section first).
 - The "Checks" workflow runs only when started by hand.
 - Added an OSV-Scanner workflow (official image `ghcr.io/google/osv-scanner`, pinned) that runs
   on pushes to `master`, on pull requests and weekly. Accepted advisories live in
