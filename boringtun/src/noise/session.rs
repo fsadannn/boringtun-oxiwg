@@ -31,14 +31,13 @@ const DATA_OFFSET: usize = 16;
 /// The overhead of the AEAD
 const AEAD_SIZE: usize = 16;
 
-/// Initiator should rekey after sending this many messages on a session.
+/// A new handshake is started once this many messages were sent on a session.
 /// Per the WireGuard whitepaper section 5.2.
-#[allow(dead_code)]
 pub(crate) const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
 /// Both initiator and responder must refuse to send or receive on a session
 /// once this many messages have been processed. Per the WireGuard whitepaper
-/// section 5.2.
-pub(crate) const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 16) - 1;
+/// section 5.2: 2^64 - 2^13 - 1, the same value as Linux and wireguard-go.
+pub(crate) const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
 
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
@@ -293,6 +292,16 @@ impl Session {
     }
 
     /// Returns the estimated downstream packet loss for this session
+    /// The number of packets sent (or refused) on this session so far
+    pub(super) fn sending_counter(&self) -> u64 {
+        self.sending_key_counter.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sending_counter(&self, counter: u64) {
+        self.sending_key_counter.store(counter, Ordering::Relaxed);
+    }
+
     pub(super) fn current_packet_cnt(&self) -> (u64, u64) {
         let counter_validator = self.receiving_key_counter.lock();
         (counter_validator.next, counter_validator.receive_cnt)
