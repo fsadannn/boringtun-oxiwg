@@ -12,13 +12,13 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 | `boringtun/src/ffi`, `jni.rs`, `wireguard_ffi.h`, `serialization.rs` (features `ffi-bindings`, `jni-bindings`) | Rust-only consumer. |
 | `staticlib` / `cdylib` crate types | Only the `rlib` is needed; the others cost build and link time. |
 | Dependencies only those parts used: `base64`, `hex`, `untrusted`, `libc`, `ip_network`, `ip_network_table`, `socket2`, `thiserror`, `jni`, `tracing-subscriber` (now dev-only), nix `user` feature | Smaller dependency tree to audit. |
-| `.cargo/config.toml` (`sudo -E` runner), Semgrep workflow, Dependabot | Only needed by the device tests, or Cloudflare's own tooling. |
+| `.cargo/config.toml` (`sudo -E` runner), Semgrep workflow, Dependabot | Only needed by the device tests, or Cloudflare's own tooling. Semgrep stays out until its Rust support improves (few rules, no cross-function data flow). |
 
 ## Changed
 
 - Edition 2021, `publish = false`, version `0.8.0-oxiwg.N`. Releases are git tags `v<version>`.
 - The "Checks" workflow runs only when started by hand.
-- Added a manual OSV-Scanner workflow (official image `ghcr.io/google/osv-scanner`, pinned), with
+- Added an automatic OSV-Scanner workflow (pushes to `master`, pull requests, weekly) (official image `ghcr.io/google/osv-scanner`, pinned), with
   accepted advisories in `osv-scanner.toml`, like OxiWG.
 
 ## Rules for following upstream
