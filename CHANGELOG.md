@@ -5,6 +5,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-oxiwg.2]
+
+### Security
+- reject identity and small-order peer ephemeral public keys (upstream PR #503, issue #502)
+- enforce REJECT_AFTER_MESSAGES (2^64 - 2^13 - 1) on send and receive, and start a new handshake
+  after REKEY_AFTER_MESSAGES (2^60) packets (upstream PR #478, issue #64)
+- constant-time comparisons with `subtle` instead of ring's deprecated helper (upstream PR #479)
+- round the handshake timestamp down to 2^24 ns, like Linux and wireguard-go (upstream issue #53)
+
+### Fixed
+- send the first persistent keepalive without waiting a full interval (upstream PR #506, issue #493)
+
+### Added
+- `WireGuardError::InvalidPublicKey`
+
 ## [0.8.0-oxiwg.1] - fork of cloudflare/boringtun
 
 ### Removed

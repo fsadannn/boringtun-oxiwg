@@ -40,4 +40,8 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 
 | Upstream | What | Version |
 | --- | --- | --- |
-| — | — | — |
+| PR #479 | Constant-time MAC and key comparisons with `subtle` (ring's helper is deprecated) | 0.8.0-oxiwg.2 |
+| PR #503 (issue #502) | Reject identity and small-order peer ephemeral keys (non-contributory DH) | 0.8.0-oxiwg.2 |
+| PR #478 (issue #64) | Enforce REJECT_AFTER_MESSAGES; here with the spec value 2^64 - 2^13 - 1 and REKEY_AFTER_MESSAGES added | 0.8.0-oxiwg.2 |
+| PR #506 (issue #493) | First persistent keepalive without waiting a full interval | 0.8.0-oxiwg.2 |
+| issue #53 (own fix) | Handshake timestamp rounded down to 2^24 ns | 0.8.0-oxiwg.2 |
