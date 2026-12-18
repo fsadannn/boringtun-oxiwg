@@ -5,8 +5,11 @@ pub mod errors;
 pub mod handshake;
 pub mod rate_limiter;
 
+mod parallel;
 mod session;
 mod timers;
+
+pub use session::Session;
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
@@ -61,7 +64,7 @@ pub struct Tunn {
     /// The handshake currently in progress
     handshake: handshake::Handshake,
     /// The N_SESSIONS most recent sessions, index is session id modulo N_SESSIONS
-    sessions: [Option<session::Session>; N_SESSIONS],
+    sessions: [Option<Arc<session::Session>>; N_SESSIONS],
     /// Index of most recently used session
     current: usize,
     /// Queue to store blocked packets
@@ -71,6 +74,20 @@ pub struct Tunn {
     tx_bytes: usize,
     rx_bytes: usize,
     rate_limiter: Arc<RateLimiter>,
+    /// Tunnel MTU for padding outgoing packets to 16 bytes; 0 = unknown, no padding.
+    mtu: usize,
+}
+
+impl std::fmt::Debug for Tunn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tunn")
+            .field("handshake", &self.handshake)
+            .field("sessions", &self.sessions)
+            .field("current", &self.current)
+            .field("tx_bytes", &self.tx_bytes)
+            .field("rx_bytes", &self.rx_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 type MessageType = u32;
@@ -220,6 +237,17 @@ impl Tunn {
             rate_limiter: rate_limiter.unwrap_or_else(|| {
                 Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
             }),
+            mtu: 0,
+        }
+    }
+
+    /// Sets the MTU of the tunnel interface. Outgoing packets are then padded with zeros to a
+    /// multiple of 16 bytes without going over it (WireGuard whitepaper 5.4.6), which hides
+    /// their exact length. `None` (the default) sends them unpadded.
+    pub fn set_mtu(&mut self, mtu: Option<u16>) {
+        self.mtu = usize::from(mtu.unwrap_or(0));
+        for s in self.sessions.iter().flatten() {
+            s.set_mtu(self.mtu);
         }
     }
 
@@ -239,6 +267,17 @@ impl Tunn {
         for s in &mut self.sessions {
             *s = None;
         }
+    }
+
+    /// Replace the preshared key used by subsequent handshakes.
+    ///
+    /// Unlike [`Tunn::set_static_private`], existing sessions and timers are kept: traffic
+    /// keeps flowing on the current session, and only the next handshake (initiated or
+    /// received after this call) uses the new key. A handshake initiation that is already
+    /// in flight completes with the key it was sent with. `None` clears the key. The
+    /// replaced key is wiped from memory.
+    pub fn set_preshared_key(&mut self, preshared_key: Option<[u8; 32]>) {
+        self.handshake.set_preshared_key(preshared_key);
     }
 
     /// Encapsulate a single packet from the tunnel interface.
@@ -335,7 +374,8 @@ impl Tunn {
 
         // Store new session in ring buffer
         let index = session.local_index();
-        self.sessions[index % N_SESSIONS] = Some(session);
+        session.set_mtu(self.mtu);
+        self.sessions[index % N_SESSIONS] = Some(Arc::new(session));
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick(TimerName::TimeLastPacketSent);
@@ -367,7 +407,8 @@ impl Tunn {
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
-        self.sessions[index] = Some(session);
+        session.set_mtu(self.mtu);
+        self.sessions[index] = Some(Arc::new(session));
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick_session_established(true, index); // New session established, we are the initiator
@@ -472,48 +513,12 @@ impl Tunn {
     /// Check if an IP packet is v4 or v6, truncate to the length indicated by the length field
     /// Returns the truncated packet and the source IP as TunnResult
     fn validate_decapsulated_packet<'a>(&mut self, packet: &'a mut [u8]) -> TunnResult<'a> {
-        let (computed_len, src_ip_address) = match packet.len() {
-            0 => return TunnResult::Done, // This is keepalive, and not an error
-            _ if packet[0] >> 4 == 4 && packet.len() >= IPV4_MIN_HEADER_SIZE => {
-                let len_bytes: [u8; IP_LEN_SZ] = packet[IPV4_LEN_OFF..IPV4_LEN_OFF + IP_LEN_SZ]
-                    .try_into()
-                    .unwrap();
-                let addr_bytes: [u8; IPV4_IP_SZ] = packet
-                    [IPV4_SRC_IP_OFF..IPV4_SRC_IP_OFF + IPV4_IP_SZ]
-                    .try_into()
-                    .unwrap();
-                (
-                    u16::from_be_bytes(len_bytes) as usize,
-                    IpAddr::from(addr_bytes),
-                )
-            }
-            _ if packet[0] >> 4 == 6 && packet.len() >= IPV6_MIN_HEADER_SIZE => {
-                let len_bytes: [u8; IP_LEN_SZ] = packet[IPV6_LEN_OFF..IPV6_LEN_OFF + IP_LEN_SZ]
-                    .try_into()
-                    .unwrap();
-                let addr_bytes: [u8; IPV6_IP_SZ] = packet
-                    [IPV6_SRC_IP_OFF..IPV6_SRC_IP_OFF + IPV6_IP_SZ]
-                    .try_into()
-                    .unwrap();
-                (
-                    u16::from_be_bytes(len_bytes) as usize + IPV6_MIN_HEADER_SIZE,
-                    IpAddr::from(addr_bytes),
-                )
-            }
-            _ => return TunnResult::Err(WireGuardError::InvalidPacket),
-        };
-
-        if computed_len > packet.len() {
-            return TunnResult::Err(WireGuardError::InvalidPacket);
+        let result = check_decapsulated_packet(packet);
+        if let TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) = &result {
+            self.timer_tick(TimerName::TimeLastDataPacketReceived);
+            self.rx_bytes += p.len();
         }
-
-        self.timer_tick(TimerName::TimeLastDataPacketReceived);
-        self.rx_bytes += computed_len;
-
-        match src_ip_address {
-            IpAddr::V4(addr) => TunnResult::WriteToTunnelV4(&mut packet[..computed_len], addr),
-            IpAddr::V6(addr) => TunnResult::WriteToTunnelV6(&mut packet[..computed_len], addr),
-        }
+        result
     }
 
     /// Get a packet from the queue, and try to encapsulate it
@@ -595,22 +600,65 @@ impl Tunn {
     }
 }
 
+/// Checks that a decrypted packet is an IPv4 or IPv6 packet and truncates it to the length in
+/// its header. Returns `Done` for a keepalive (empty packet). Touches no tunnel state.
+fn check_decapsulated_packet(packet: &mut [u8]) -> TunnResult<'_> {
+    let (computed_len, src_ip_address) = match packet.len() {
+        0 => return TunnResult::Done, // This is keepalive, and not an error
+        _ if packet[0] >> 4 == 4 && packet.len() >= IPV4_MIN_HEADER_SIZE => {
+            let len_bytes: [u8; IP_LEN_SZ] = packet[IPV4_LEN_OFF..IPV4_LEN_OFF + IP_LEN_SZ]
+                .try_into()
+                .unwrap();
+            let addr_bytes: [u8; IPV4_IP_SZ] = packet
+                [IPV4_SRC_IP_OFF..IPV4_SRC_IP_OFF + IPV4_IP_SZ]
+                .try_into()
+                .unwrap();
+            (
+                u16::from_be_bytes(len_bytes) as usize,
+                IpAddr::from(addr_bytes),
+            )
+        }
+        _ if packet[0] >> 4 == 6 && packet.len() >= IPV6_MIN_HEADER_SIZE => {
+            let len_bytes: [u8; IP_LEN_SZ] = packet[IPV6_LEN_OFF..IPV6_LEN_OFF + IP_LEN_SZ]
+                .try_into()
+                .unwrap();
+            let addr_bytes: [u8; IPV6_IP_SZ] = packet
+                [IPV6_SRC_IP_OFF..IPV6_SRC_IP_OFF + IPV6_IP_SZ]
+                .try_into()
+                .unwrap();
+            (
+                u16::from_be_bytes(len_bytes) as usize + IPV6_MIN_HEADER_SIZE,
+                IpAddr::from(addr_bytes),
+            )
+        }
+        _ => return TunnResult::Err(WireGuardError::InvalidPacket),
+    };
+
+    if computed_len > packet.len() {
+        return TunnResult::Err(WireGuardError::InvalidPacket);
+    }
+
+    match src_ip_address {
+        IpAddr::V4(addr) => TunnResult::WriteToTunnelV4(&mut packet[..computed_len], addr),
+        IpAddr::V6(addr) => TunnResult::WriteToTunnelV6(&mut packet[..computed_len], addr),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "mock-instant")]
     use crate::noise::timers::{REKEY_AFTER_TIME, REKEY_TIMEOUT};
 
     use super::*;
-    use rand_core::{OsRng, RngCore};
 
     fn create_two_tuns() -> (Tunn, Tunn) {
-        let my_secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let my_secret_key = x25519_dalek::StaticSecret::random();
         let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
-        let my_idx = OsRng.next_u32();
+        let my_idx = getrandom::u32().unwrap();
 
-        let their_secret_key = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let their_secret_key = x25519_dalek::StaticSecret::random();
         let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
-        let their_idx = OsRng.next_u32();
+        let their_idx = getrandom::u32().unwrap();
 
         let my_tun = Tunn::new(my_secret_key, their_public_key, None, None, my_idx, None);
 
@@ -707,6 +755,148 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mock-instant")]
+    fn time_since_last_received() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        assert!(my_tun.time_since_last_received().is_none());
+        let init = create_handshake_init(&mut my_tun);
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        assert!(my_tun.time_since_last_received().unwrap() < Duration::from_secs(1));
+
+        mock_instant::MockClock::advance(Duration::from_secs(5));
+        let mut dst = vec![0u8; 2048];
+        my_tun.update_timers(&mut dst);
+        their_tun.update_timers(&mut dst);
+        let quiet = my_tun.time_since_last_received().unwrap();
+        assert!(quiet >= Duration::from_secs(5), "{quiet:?}");
+
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+        assert!(my_tun.time_since_last_received().unwrap() < Duration::from_secs(1));
+    }
+
+    /// Delivers datagrams between two tunnels until no more are produced. Returns how many IP
+    /// packets each side received (index 0: `peers[0]`).
+    #[cfg(feature = "mock-instant")]
+    fn deliver(peers: [&mut Tunn; 2], mut wire: Vec<(usize, Vec<u8>)>) -> [usize; 2] {
+        let mut got = [0usize; 2];
+        let [a, b] = peers;
+        let tuns = [a, b];
+        let mut dst = vec![0u8; 2048];
+        while let Some((to, datagram)) = wire.pop() {
+            let mut input = datagram;
+            loop {
+                match tuns[to].decapsulate(None, &input, &mut dst) {
+                    TunnResult::WriteToNetwork(out) => wire.push((1 - to, out.to_vec())),
+                    TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => {
+                        got[to] += 1
+                    }
+                    _ => break,
+                }
+                // Repeat with an empty datagram to flush packets queued during a handshake.
+                input = Vec::new();
+            }
+        }
+        got
+    }
+
+    /// Upstream issue #495 reported 0.7.1 sessions going one-way deaf 15-30 s after each
+    /// handshake (client keepalive 25 s, update_timers every 250 ms, steady traffic). Run that
+    /// pattern for 10 minutes of mocked time, across several rekeys, and check that traffic
+    /// keeps flowing both ways all the time.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn no_one_way_deaf_windows_across_rekeys() {
+        let client_key = x25519_dalek::StaticSecret::random();
+        let server_key = x25519_dalek::StaticSecret::random();
+        let client_pub = x25519_dalek::PublicKey::from(&client_key);
+        let server_pub = x25519_dalek::PublicKey::from(&server_key);
+        let mut client = Tunn::new(client_key, server_pub, None, Some(25), 1, None);
+        let mut server = Tunn::new(server_key, client_pub, None, None, 2, None);
+        client.set_mtu(Some(1420));
+        server.set_mtu(Some(1420));
+
+        let tick = Duration::from_millis(250);
+        let ticks = 4 * 600;
+        let (mut sent, mut got) = ([0usize; 2], [0usize; 2]);
+        let mut last_heard = [0usize; 2];
+        let mut longest_silence = [0usize; 2];
+        let mut handshakes = 0;
+        let mut dst = vec![0u8; 2048];
+        for t in 0..ticks {
+            mock_instant::MockClock::advance(tick);
+            let mut wire = Vec::new();
+            for (i, tun) in [&mut client, &mut server].into_iter().enumerate() {
+                if let TunnResult::WriteToNetwork(out) = tun.update_timers(&mut dst) {
+                    if matches!(
+                        Tunn::parse_incoming_packet(out),
+                        Ok(Packet::HandshakeInit(_))
+                    ) {
+                        handshakes += 1;
+                    }
+                    wire.push((1 - i, out.to_vec()));
+                }
+            }
+            // The client sends a request every tick, the server answers each one.
+            let packet = create_ipv4_udp_packet();
+            if let TunnResult::WriteToNetwork(out) = client.encapsulate(&packet, &mut dst) {
+                wire.push((1, out.to_vec()));
+            }
+            sent[1] += 1;
+            let before = got;
+            let r = deliver([&mut client, &mut server], wire);
+            got[0] += r[0];
+            got[1] += r[1];
+            let answers = got[1] - before[1];
+            let mut wire = Vec::new();
+            for _ in 0..answers {
+                if let TunnResult::WriteToNetwork(out) = server.encapsulate(&packet, &mut dst) {
+                    wire.push((0, out.to_vec()));
+                }
+                sent[0] += 1;
+            }
+            let r = deliver([&mut client, &mut server], wire);
+            got[0] += r[0];
+            got[1] += r[1];
+            for i in 0..2 {
+                if got[i] > before[i] {
+                    last_heard[i] = t;
+                }
+                longest_silence[i] = longest_silence[i].max(t - last_heard[i]);
+            }
+        }
+        // 10 minutes at REKEY_AFTER_TIME (120 s): several handshakes happened.
+        assert!(handshakes >= 4, "only {handshakes} handshakes");
+        assert_eq!(got, sent, "packets lost");
+        assert!(
+            longest_silence.iter().all(|&s| s <= 1),
+            "a side went quiet for {longest_silence:?} ticks"
+        );
+    }
+
+    #[test]
+    fn padded_packets_with_mtu() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        my_tun.set_mtu(Some(1420));
+        let packet = create_ipv4_udp_packet();
+        assert_eq!(packet.len(), 32);
+        let mut packet = packet[..31].to_vec(); // 31 bytes of IP: padded to 32
+        packet[3] = 31; // IPv4 total length
+        let mut dst = vec![0u8; 2048];
+        let sent = match my_tun.encapsulate(&packet, &mut dst) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sent.len(), 32 + 32);
+        let mut out = vec![0u8; 2048];
+        match their_tun.decapsulate(None, &sent, &mut out) {
+            TunnResult::WriteToTunnelV4(p, _) => assert_eq!(p, &packet[..]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn rekey_after_messages_starts_a_handshake_on_either_side() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
         assert!(matches!(their_tun.update_timers(&mut []), TunnResult::Done));
@@ -785,9 +975,9 @@ mod tests {
     #[test]
     #[cfg(feature = "mock-instant")]
     fn persistent_keepalive_starts_immediately() {
-        let my_secret_key = x25519::StaticSecret::random_from_rng(OsRng);
+        let my_secret_key = x25519::StaticSecret::random();
         let my_public_key = x25519::PublicKey::from(&my_secret_key);
-        let their_secret_key = x25519::StaticSecret::random_from_rng(OsRng);
+        let their_secret_key = x25519::StaticSecret::random();
         let their_public_key = x25519::PublicKey::from(&their_secret_key);
         let mut my_tun = Tunn::new(my_secret_key, their_public_key, None, Some(25), 1, None);
         let mut their_tun = Tunn::new(their_secret_key, my_public_key, None, None, 2, None);
@@ -879,5 +1069,195 @@ mod tests {
             unreachable!();
         };
         assert_eq!(sent_packet_buf, recv_packet_buf);
+    }
+
+    const PSK: [u8; 32] = [0xA7; 32];
+    const OTHER_PSK: [u8; 32] = [0x5C; 32];
+
+    /// Two tunnels that know each other, the PSK given to each side at creation.
+    fn create_two_tuns_with_psk(mine: Option<[u8; 32]>, theirs: Option<[u8; 32]>) -> (Tunn, Tunn) {
+        let my_secret_key = x25519_dalek::StaticSecret::random();
+        let my_public_key = x25519_dalek::PublicKey::from(&my_secret_key);
+        let their_secret_key = x25519_dalek::StaticSecret::random();
+        let their_public_key = x25519_dalek::PublicKey::from(&their_secret_key);
+        let my_tun = Tunn::new(
+            my_secret_key,
+            their_public_key,
+            mine,
+            None,
+            getrandom::u32().unwrap(),
+            None,
+        );
+        let their_tun = Tunn::new(
+            their_secret_key,
+            my_public_key,
+            theirs,
+            None,
+            getrandom::u32().unwrap(),
+            None,
+        );
+        (my_tun, their_tun)
+    }
+
+    /// Handshake timestamps must strictly increase; with mocked time nothing advances on its own.
+    /// This fork rounds them down to 2^24 ns (~16.8 ms), so step past that.
+    fn advance_clock() {
+        #[cfg(feature = "mock-instant")]
+        mock_instant::MockClock::advance(Duration::from_millis(20));
+        #[cfg(not(feature = "mock-instant"))]
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    /// Force a fresh handshake initiation regardless of the handshake state.
+    fn force_handshake_init(tun: &mut Tunn) -> Vec<u8> {
+        advance_clock();
+        let mut dst = vec![0u8; 2048];
+        match tun.format_handshake_initiation(&mut dst, true) {
+            TunnResult::WriteToNetwork(sent) => sent.to_vec(),
+            other => panic!("expected a handshake initiation, got {:?}", other),
+        }
+    }
+
+    /// Run a full handshake initiated by `initiator`; Ok when the initiator accepted the response.
+    fn try_handshake(initiator: &mut Tunn, responder: &mut Tunn) -> Result<(), WireGuardError> {
+        let init = force_handshake_init(initiator);
+        let resp = create_handshake_response(responder, &init);
+        let mut dst = vec![0u8; 2048];
+        match initiator.decapsulate(None, &resp, &mut dst) {
+            TunnResult::WriteToNetwork(keepalive) => {
+                let keepalive = keepalive.to_vec();
+                parse_keepalive(responder, &keepalive);
+                Ok(())
+            }
+            TunnResult::Err(e) => Err(e),
+            other => panic!("unexpected handshake result {:?}", other),
+        }
+    }
+
+    /// One IP packet from `from` to `to` over the current session; true if it arrived intact.
+    fn carries_packet(from: &mut Tunn, to: &mut Tunn) -> bool {
+        let sent = create_ipv4_udp_packet();
+        let mut from_dst = [0u8; 1024];
+        let mut to_dst = [0u8; 1024];
+        let data = match from.encapsulate(&sent, &mut from_dst) {
+            TunnResult::WriteToNetwork(data) => data,
+            _ => return false,
+        };
+        match to.decapsulate(None, data, &mut to_dst) {
+            TunnResult::WriteToTunnelV4(recv, _) => recv == &sent[..],
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn set_preshared_key_keeps_the_current_session() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+
+        my_tun.set_preshared_key(Some(PSK));
+        their_tun.set_preshared_key(Some(PSK));
+
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+        // Timers were not reset: the established session is still considered fresh.
+        assert!(matches!(my_tun.update_timers(&mut []), TunnResult::Done));
+        assert!(matches!(their_tun.update_timers(&mut []), TunnResult::Done));
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+    }
+
+    #[test]
+    fn next_handshake_uses_the_new_preshared_key() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        my_tun.set_preshared_key(Some(PSK));
+        their_tun.set_preshared_key(Some(PSK));
+
+        // Either side may start the next handshake.
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake with matching PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+        try_handshake(&mut their_tun, &mut my_tun).expect("handshake with matching PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+    }
+
+    #[test]
+    fn next_handshake_fails_against_a_peer_without_the_preshared_key() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        my_tun.set_preshared_key(Some(PSK));
+        assert!(matches!(
+            try_handshake(&mut my_tun, &mut their_tun),
+            Err(WireGuardError::InvalidAeadTag)
+        ));
+        assert!(matches!(
+            try_handshake(&mut their_tun, &mut my_tun),
+            Err(WireGuardError::InvalidAeadTag)
+        ));
+
+        // Different keys on both sides fail the same way.
+        their_tun.set_preshared_key(Some(OTHER_PSK));
+        assert!(matches!(
+            try_handshake(&mut my_tun, &mut their_tun),
+            Err(WireGuardError::InvalidAeadTag)
+        ));
+    }
+
+    #[test]
+    fn clearing_the_preshared_key_restores_handshakes_with_a_peer_without_one() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_with_psk(Some(PSK), None);
+        assert!(try_handshake(&mut my_tun, &mut their_tun).is_err());
+
+        my_tun.set_preshared_key(None);
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake after clearing the PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+    }
+
+    #[test]
+    fn preshared_key_given_to_new_still_works() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_with_psk(Some(PSK), Some(PSK));
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake with matching PSK");
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+    }
+
+    #[test]
+    fn initiation_in_flight_completes_with_the_preshared_key_it_was_sent_with() {
+        // Neither side holds a PSK when the initiation leaves.
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let init = force_handshake_init(&mut my_tun);
+        // The key changes while the initiation is in flight; the peer answers without one.
+        my_tun.set_preshared_key(Some(PSK));
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+
+        // The handshake after that uses the new key.
+        assert!(try_handshake(&mut my_tun, &mut their_tun).is_err());
+        their_tun.set_preshared_key(Some(PSK));
+        try_handshake(&mut my_tun, &mut their_tun).expect("handshake with matching PSK");
+    }
+
+    #[test]
+    fn debug_output_never_contains_the_preshared_key() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_with_psk(Some(PSK), Some(PSK));
+        // In flight, so the init state holding a PSK snapshot exists too.
+        let _init = force_handshake_init(&mut my_tun);
+        their_tun.set_preshared_key(Some(OTHER_PSK));
+
+        // Any 8 consecutive key bytes, in hex or decimal-array form, whitespace ignored.
+        let leaks = |psk: &[u8; 32], s: &str| {
+            let compact: String = s.split_whitespace().collect::<String>().to_lowercase();
+            let hex: String = psk[..8].iter().map(|b| format!("{:02x}", b)).collect();
+            let dec: Vec<String> = psk[..8].iter().map(|b| b.to_string()).collect();
+            compact.contains(&hex) || compact.contains(&dec.join(","))
+        };
+        for (tun, psk) in [(&my_tun, &PSK), (&their_tun, &OTHER_PSK)] {
+            let plain = format!("{:?}", tun);
+            let pretty = format!("{:#?}", tun);
+            for s in [&plain, &pretty] {
+                assert!(!leaks(psk, s), "PSK leaked through Debug: {}", s);
+                assert!(s.contains("<redacted>"), "PSK field not redacted: {}", s);
+            }
+        }
     }
 }

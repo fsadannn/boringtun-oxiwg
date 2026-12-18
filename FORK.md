@@ -18,12 +18,25 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 
 - Edition 2021, `publish = false`, version `0.8.0-oxiwg.N`. Releases are git tags `v<version>`.
 - The "Checks" workflow runs only when started by hand.
+- `.cargo/config.toml` builds curve25519-dalek with its formally verified `fiat` backend
+  (`--cfg curve25519_dalek_backend="fiat"`), the one OxiWG ships, so tests and benchmarks here
+  use it too. It is a compiler flag, not a Cargo feature: a library cannot turn it on for its
+  users, so OxiWG sets it itself. About 12% slower per X25519 operation (≈48 µs instead of
+  ≈42 µs on x86-64), a few tens of µs per handshake.
 - Added an OSV-Scanner workflow (official image `ghcr.io/google/osv-scanner`, pinned) that runs
   on pushes to `master`, on pull requests and weekly. Accepted advisories live in
   `osv-scanner.toml`, like in OxiWG.
 - Added a Gitleaks workflow (official image `ghcr.io/gitleaks/gitleaks`, pinned) over the whole
   history, on pushes to `master` and pull requests. `.gitleaks.toml` allowlists the RFC 7539 test
   vectors in an old upstream file.
+
+## Added
+
+- `noise/parallel.rs`: an API to encrypt and decrypt data packets on many threads (sessions are
+  `Arc<Session>` with `seal`/`open` on `&self`; timers are fed once per batch with
+  `note_sent`/`note_received`). Handshakes and timers still go through `Tunn`.
+- Padding of data packets to 16 bytes, capped by the MTU given to `Tunn::set_mtu` (upstream
+  left it as a TODO).
 
 ## Rules for following upstream
 
@@ -45,3 +58,11 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 | PR #478 (issue #64) | Enforce REJECT_AFTER_MESSAGES; here with the spec value 2^64 - 2^13 - 1 and REKEY_AFTER_MESSAGES added | 0.8.0-oxiwg.2 |
 | PR #506 (issue #493) | First persistent keepalive without waiting a full interval | 0.8.0-oxiwg.2 |
 | issue #53 (own fix) | Handshake timestamp rounded down to 2^24 ns | 0.8.0-oxiwg.2 |
+| PR #392 | `Tunn::time_since_last_received` | 0.8.0-oxiwg.3 |
+| PR #505 | `Tunn::set_preshared_key` (PSK rotation without dropping sessions); PSK redacted in `Debug`. Tests sleep past the 2^24 ns timestamp rounding | 0.8.0-oxiwg.3 |
+
+## Upstream issues looked at
+
+| Upstream | Finding |
+| --- | --- |
+| issue #495 (0.7.1 one-way deaf sessions ~15-30 s after a handshake, 0.6.0 fine) | Not reproduced. Between 0.6.0 and 0.7.1 `noise/` only changed in signatures (`Tunn::new` infallible) and the nonce counter type (`AtomicUsize` to `AtomicU64`); timer and session logic is identical. The rest is dependency bumps (ring 0.17, x25519-dalek 2, nix 0.31). The test `no_one_way_deaf_windows_across_rekeys` runs the reported pattern (keepalive 25 s, timers every 250 ms, steady traffic) for 10 minutes of mocked time over 5 handshakes with no loss and no quiet tick. Likely server- or integration-side; revisit if upstream finds a cause. |
