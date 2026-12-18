@@ -25,6 +25,12 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
   history, on pushes to `master` and pull requests. `.gitleaks.toml` allowlists the RFC 7539 test
   vectors in an old upstream file.
 
+## Added
+
+- `noise/parallel.rs`: an API to encrypt and decrypt data packets on many threads (sessions are
+  `Arc<Session>` with `seal`/`open` on `&self`; timers are fed once per batch with
+  `note_sent`/`note_received`). Handshakes and timers still go through `Tunn`.
+
 ## Rules for following upstream
 
 1. Never move or reformat files under `boringtun/src/noise/`, so upstream patches still apply.
