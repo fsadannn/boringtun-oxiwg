@@ -7,6 +7,17 @@ use parking_lot::Mutex;
 use portable_atomic::{AtomicU64, Ordering};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 
+#[cfg(feature = "mock-instant")]
+use mock_instant::Instant;
+
+#[cfg(not(feature = "mock-instant"))]
+use crate::sleepyinstant::Instant;
+
+/// The keys and counters of one WireGuard session (one handshake).
+///
+/// `Tunn` hands these out as `Arc<Session>` (see `Tunn::sending_session` and
+/// `Tunn::receiving_session`) so packets can be encrypted and decrypted on many threads at
+/// once with [`Session::seal`] and [`Session::open`].
 pub struct Session {
     pub(crate) receiving_index: u32,
     sending_index: u32,
@@ -14,6 +25,8 @@ pub struct Session {
     sender: LessSafeKey,
     sending_key_counter: AtomicU64,
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
+    /// When the handshake that made this session completed.
+    established: Instant,
 }
 
 impl std::fmt::Debug for Session {
@@ -175,6 +188,7 @@ impl Session {
             sender: LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &sending_key).unwrap()),
             sending_key_counter: AtomicU64::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
+            established: Instant::now(),
         }
     }
 
@@ -305,6 +319,53 @@ impl Session {
     pub(super) fn current_packet_cnt(&self) -> (u64, u64) {
         let counter_validator = self.receiving_key_counter.lock();
         (counter_validator.next, counter_validator.receive_cnt)
+    }
+
+    /// Whether this session is older than REJECT_AFTER_TIME and must not be used any more.
+    pub fn is_expired(&self) -> bool {
+        self.established.elapsed() >= super::timers::REJECT_AFTER_TIME
+    }
+
+    /// Our index for this session: the `receiver_idx` of the data packets the peer sends on it.
+    /// Pass it to `Tunn::note_received`.
+    pub fn index(&self) -> u32 {
+        self.receiving_index
+    }
+
+    /// Encrypts one IP packet (or a keepalive, if `src` is empty) into a data message in `dst`.
+    ///
+    /// Safe to call from many threads at once on the same session. Returns `None` once the
+    /// session is too old (REJECT_AFTER_TIME) or has used up its nonces
+    /// (REJECT_AFTER_MESSAGES); send through `Tunn::encapsulate` then, which queues the packet
+    /// and starts a handshake. Tunnel timers and counters are not updated here: call
+    /// `Tunn::note_sent` once per batch.
+    ///
+    /// # Panics
+    /// Panics if `dst` is shorter than `src.len() + 32`.
+    pub fn seal<'a>(&self, src: &[u8], dst: &'a mut [u8]) -> Option<&'a mut [u8]> {
+        if self.is_expired() {
+            return None;
+        }
+        self.format_packet_data(src, dst)
+    }
+
+    /// Decrypts a data message (from `Tunn::parse_incoming_packet`) into `dst`.
+    ///
+    /// Safe to call from many threads at once on the same session; replayed counters are
+    /// rejected. Returns `WriteToTunnelV4`/`WriteToTunnelV6` with the IP packet, `Done` for a
+    /// keepalive, or `Err`. Tunnel timers and counters are not updated here: call
+    /// `Tunn::note_received` once per batch.
+    ///
+    /// # Panics
+    /// Panics if `dst` is shorter than the encrypted payload.
+    pub fn open<'a>(&self, packet: PacketData, dst: &'a mut [u8]) -> super::TunnResult<'a> {
+        if self.is_expired() {
+            return super::TunnResult::Err(WireGuardError::NoCurrentSession);
+        }
+        match self.receive_packet_data(packet, dst) {
+            Ok(decrypted) => super::check_decapsulated_packet(decrypted),
+            Err(e) => super::TunnResult::Err(e),
+        }
     }
 }
 

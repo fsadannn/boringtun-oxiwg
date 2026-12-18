@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - x25519-dalek 3 / curve25519-dalek 5 (fixes RUSTSEC-2026-0620 in curve25519-dalek 4's AVX-512
   backend; x25519 itself was not affected)
 
+### Added
+- parallel encryption: `Tunn::sending_session` / `Tunn::receiving_session` hand out
+  `Arc<noise::Session>`; `Session::seal` and `Session::open` take `&self` and can run on many
+  threads; `Tunn::note_sent` / `Tunn::note_received` update timers and byte counters once per
+  batch. A handed-out session refuses to work after REJECT_AFTER_TIME
+
 ### Changed
 - `rand_core` replaced by `getrandom` 0.4 for the system RNG; secrets use x25519-dalek's
   `random()`. The re-exported `x25519` types are now x25519-dalek 3's
