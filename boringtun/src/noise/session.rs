@@ -4,7 +4,7 @@
 use super::PacketData;
 use crate::noise::errors::WireGuardError;
 use parking_lot::Mutex;
-use portable_atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicU64, AtomicUsize, Ordering};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 
 #[cfg(feature = "mock-instant")]
@@ -27,6 +27,8 @@ pub struct Session {
     receiving_key_counter: Mutex<ReceivingKeyCounterValidator>,
     /// When the handshake that made this session completed.
     established: Instant,
+    /// Tunnel MTU used to pad outgoing packets to a multiple of 16 bytes; 0 = no padding.
+    mtu: AtomicUsize,
 }
 
 impl std::fmt::Debug for Session {
@@ -43,6 +45,22 @@ impl std::fmt::Debug for Session {
 const DATA_OFFSET: usize = 16;
 /// The overhead of the AEAD
 const AEAD_SIZE: usize = 16;
+/// Plaintext is padded to a multiple of this, per the WireGuard whitepaper section 5.4.6.
+const PADDING_MULTIPLE: usize = 16;
+
+/// Length of `packet_len` once padded to a multiple of 16 bytes without going over the MTU,
+/// like wireguard-go's `calculatePaddingSize`. A keepalive (0) stays 0. `mtu` 0 = no padding.
+fn padded_len(packet_len: usize, mtu: usize) -> usize {
+    if mtu == 0 {
+        return packet_len;
+    }
+    let mut last_unit = packet_len;
+    if last_unit > mtu {
+        last_unit %= mtu;
+    }
+    let padded = last_unit.div_ceil(PADDING_MULTIPLE) * PADDING_MULTIPLE;
+    packet_len + padded.min(mtu).saturating_sub(last_unit)
+}
 
 /// A new handshake is started once this many messages were sent on a session.
 /// Per the WireGuard whitepaper section 5.2.
@@ -189,6 +207,7 @@ impl Session {
             sending_key_counter: AtomicU64::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
             established: Instant::now(),
+            mtu: AtomicUsize::new(0),
         }
     }
 
@@ -241,20 +260,25 @@ impl Session {
         receiver_index.copy_from_slice(&self.sending_index.to_le_bytes());
         counter.copy_from_slice(&sending_key_counter.to_le_bytes());
 
-        // TODO: spec requires padding to 16 bytes, but actually works fine without it
+        // Pad with zeros to a multiple of 16 bytes (capped by the MTU, and by the room in dst
+        // so the documented dst size still works); the receiver drops the padding using the
+        // length in the IP header.
+        let len =
+            padded_len(src.len(), self.mtu.load(Ordering::Relaxed)).min(data.len() - AEAD_SIZE);
         let n = {
             let mut nonce = [0u8; 12];
             nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
             data[..src.len()].copy_from_slice(src);
+            data[src.len()..len].fill(0);
             self.sender
                 .seal_in_place_separate_tag(
                     Nonce::assume_unique_for_key(nonce),
                     Aad::from(&[]),
-                    &mut data[..src.len()],
+                    &mut data[..len],
                 )
                 .map(|tag| {
-                    data[src.len()..src.len() + AEAD_SIZE].copy_from_slice(tag.as_ref());
-                    src.len() + AEAD_SIZE
+                    data[len..len + AEAD_SIZE].copy_from_slice(tag.as_ref());
+                    len + AEAD_SIZE
                 })
                 .unwrap()
         };
@@ -319,6 +343,11 @@ impl Session {
     pub(super) fn current_packet_cnt(&self) -> (u64, u64) {
         let counter_validator = self.receiving_key_counter.lock();
         (counter_validator.next, counter_validator.receive_cnt)
+    }
+
+    /// Sets the tunnel MTU used to pad outgoing packets; 0 turns padding off.
+    pub(super) fn set_mtu(&self, mtu: usize) {
+        self.mtu.store(mtu, Ordering::Relaxed);
     }
 
     /// Whether this session is older than REJECT_AFTER_TIME and must not be used any more.
@@ -420,6 +449,53 @@ mod tests {
         assert!(c.mark_did_receive(N_BITS * 3 + 70).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 71).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 72).is_err());
+    }
+
+    #[test]
+    fn padding_lengths() {
+        // No MTU: no padding (upstream behaviour)
+        assert_eq!(padded_len(0, 0), 0);
+        assert_eq!(padded_len(41, 0), 41);
+        // Keepalives stay empty
+        assert_eq!(padded_len(0, 1420), 0);
+        assert_eq!(padded_len(1, 1420), 16);
+        assert_eq!(padded_len(16, 1420), 16);
+        assert_eq!(padded_len(17, 1420), 32);
+        // Never past the MTU
+        assert_eq!(padded_len(1419, 1420), 1420);
+        assert_eq!(padded_len(1420, 1420), 1420);
+        assert_eq!(padded_len(1410, 1420), 1420);
+        assert_eq!(padded_len(1400, 1420), 1408);
+        // Bigger than the MTU (GSO/offload): only the last unit is padded
+        assert_eq!(padded_len(1421, 1420), 1421 + 15);
+    }
+
+    #[test]
+    fn padded_packets_round_trip() {
+        let tx = Session::new(1, 2, [7u8; 32], [9u8; 32]);
+        let rx = Session::new(2, 1, [9u8; 32], [7u8; 32]);
+        tx.set_mtu(1420);
+        for len in [0usize, 1, 15, 16, 17, 100, 1419] {
+            let src = vec![0xabu8; len];
+            let mut dst = vec![0u8; 2048];
+            let n = tx.format_packet_data(&src, &mut dst).unwrap().len();
+            assert_eq!(n, DATA_OFFSET + padded_len(len, 1420) + AEAD_SIZE);
+            let packet = match crate::noise::Tunn::parse_incoming_packet(&dst[..n]).unwrap() {
+                crate::noise::Packet::PacketData(p) => p,
+                _ => unreachable!(),
+            };
+            let mut out = vec![0u8; 2048];
+            let plain = rx.receive_packet_data(packet, &mut out).unwrap();
+            assert_eq!(&plain[..len], &src[..]);
+            assert!(plain[len..].iter().all(|&b| b == 0));
+        }
+        // Padding never needs a bigger dst than src.len() + 32
+        let src = vec![1u8; 1401];
+        let mut dst = vec![0u8; 1401 + 32];
+        assert_eq!(
+            tx.format_packet_data(&src, &mut dst).unwrap().len(),
+            1401 + 32
+        );
     }
 
     #[test]

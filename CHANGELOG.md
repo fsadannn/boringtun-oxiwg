@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Arc<noise::Session>`; `Session::seal` and `Session::open` take `&self` and can run on many
   threads; `Tunn::note_sent` / `Tunn::note_received` update timers and byte counters once per
   batch. A handed-out session refuses to work after REJECT_AFTER_TIME
+- `Tunn::set_mtu`: once the MTU is known, outgoing packets are padded with zeros to a multiple of
+  16 bytes without going over it (whitepaper 5.4.6, like Linux and wireguard-go). Off by default
 
 ### Changed
 - `rand_core` replaced by `getrandom` 0.4 for the system RNG; secrets use x25519-dalek's

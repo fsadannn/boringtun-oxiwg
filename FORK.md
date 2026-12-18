@@ -30,6 +30,8 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 - `noise/parallel.rs`: an API to encrypt and decrypt data packets on many threads (sessions are
   `Arc<Session>` with `seal`/`open` on `&self`; timers are fed once per batch with
   `note_sent`/`note_received`). Handshakes and timers still go through `Tunn`.
+- Padding of data packets to 16 bytes, capped by the MTU given to `Tunn::set_mtu` (upstream
+  left it as a TODO).
 
 ## Rules for following upstream
 
