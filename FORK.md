@@ -60,3 +60,9 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 | issue #53 (own fix) | Handshake timestamp rounded down to 2^24 ns | 0.8.0-oxiwg.2 |
 | PR #392 | `Tunn::time_since_last_received` | Unreleased |
 | PR #505 | `Tunn::set_preshared_key` (PSK rotation without dropping sessions); PSK redacted in `Debug`. Tests sleep past the 2^24 ns timestamp rounding | Unreleased |
+
+## Upstream issues looked at
+
+| Upstream | Finding |
+| --- | --- |
+| issue #495 (0.7.1 one-way deaf sessions ~15-30 s after a handshake, 0.6.0 fine) | Not reproduced. Between 0.6.0 and 0.7.1 `noise/` only changed in signatures (`Tunn::new` infallible) and the nonce counter type (`AtomicUsize` to `AtomicU64`); timer and session logic is identical. The rest is dependency bumps (ring 0.17, x25519-dalek 2, nix 0.31). The test `no_one_way_deaf_windows_across_rekeys` runs the reported pattern (keepalive 25 s, timers every 250 ms, steady traffic) for 10 minutes of mocked time over 5 handshakes with no loss and no quiet tick. Likely server- or integration-side; revisit if upstream finds a cause. |
