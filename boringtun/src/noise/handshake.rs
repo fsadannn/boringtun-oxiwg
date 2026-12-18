@@ -11,7 +11,6 @@ use aead::{Aead, Payload};
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::XChaCha20Poly1305;
-use rand_core::OsRng;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
@@ -757,7 +756,7 @@ impl Handshake {
         let mut hash = INITIAL_CHAIN_HASH;
         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
         // initiator.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random();
         // msg.message_type = 1
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&super::HANDSHAKE_INIT.to_le_bytes());
@@ -843,7 +842,7 @@ impl Handshake {
         let (encrypted_nothing, _) = rest.split_at_mut(16);
 
         // responder.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random();
         let local_index = self.inc_index();
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
@@ -1050,7 +1049,7 @@ mod tests {
 
     #[test]
     fn small_order_points_produce_a_zero_shared_secret() {
-        let secret = x25519::StaticSecret::random_from_rng(OsRng);
+        let secret = x25519::StaticSecret::random();
 
         for point in SMALL_ORDER_POINTS {
             let shared = secret.diffie_hellman(&x25519::PublicKey::from(point));
@@ -1062,9 +1061,9 @@ mod tests {
 
     #[test]
     fn handshake_initiation_rejects_non_contributory_peer_ephemeral_key() {
-        let responder_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let responder_private = x25519::StaticSecret::random();
         let responder_public = x25519::PublicKey::from(&responder_private);
-        let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let peer_private = x25519::StaticSecret::random();
         let peer_public = x25519::PublicKey::from(&peer_private);
 
         for point in SMALL_ORDER_POINTS {
@@ -1117,9 +1116,9 @@ mod tests {
 
     #[test]
     fn handshake_response_rejects_non_contributory_peer_ephemeral_key() {
-        let static_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let static_private = x25519::StaticSecret::random();
         let static_public = x25519::PublicKey::from(&static_private);
-        let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let peer_private = x25519::StaticSecret::random();
         let peer_public = x25519::PublicKey::from(&peer_private);
 
         let mut handshake = Handshake::new(static_private, static_public, peer_public, 0, None);

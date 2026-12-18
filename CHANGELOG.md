@@ -5,6 +5,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- x25519-dalek 3 / curve25519-dalek 5 (fixes RUSTSEC-2026-0620 in curve25519-dalek 4's AVX-512
+  backend; x25519 itself was not affected)
+
+### Changed
+- `rand_core` replaced by `getrandom` 0.4 for the system RNG; secrets use x25519-dalek's
+  `random()`. The re-exported `x25519` types are now x25519-dalek 3's
+
 ## [0.8.0-oxiwg.2]
 
 ### Security
