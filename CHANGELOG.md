@@ -5,6 +5,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-oxiwg.3]
+
+### Security
+- x25519-dalek 3 / curve25519-dalek 5 (fixes RUSTSEC-2026-0620 in curve25519-dalek 4's AVX-512
+  backend; x25519 itself was not affected)
+
+### Added
+- parallel encryption: `Tunn::sending_session` / `Tunn::receiving_session` hand out
+  `Arc<noise::Session>`; `Session::seal` and `Session::open` take `&self` and can run on many
+  threads; `Tunn::note_sent` / `Tunn::note_received` update timers and byte counters once per
+  batch. A handed-out session refuses to work after REJECT_AFTER_TIME
+- `Tunn::set_mtu`: once the MTU is known, outgoing packets are padded with zeros to a multiple of
+  16 bytes without going over it (whitepaper 5.4.6, like Linux and wireguard-go). Off by default
+- `Tunn::set_preshared_key`: change the PSK without dropping sessions; the next handshake uses
+  it, an initiation in flight finishes with the old one, the old key is wiped (upstream PR #505)
+- `Tunn::time_since_last_received`: time since the last authenticated packet from the peer
+  (upstream PR #392)
+- `Debug` for `Tunn` and `Handshake` without key material; `NoiseParams` no longer prints the
+  PSK (upstream PR #505)
+
+### Changed
+- this repository's builds use curve25519-dalek's `fiat` backend (`.cargo/config.toml`)
+- `rand_core` replaced by `getrandom` 0.4 for the system RNG; secrets use x25519-dalek's
+  `random()`. The re-exported `x25519` types are now x25519-dalek 3's
+- regression test for upstream issue #495 (one-way deaf sessions after a handshake); not
+  reproduced, see FORK.md
+
 ## [0.8.0-oxiwg.2]
 
 ### Security

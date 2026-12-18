@@ -11,7 +11,6 @@ use aead::{Aead, Payload};
 use blake2::digest::{FixedOutput, KeyInit};
 use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::XChaCha20Poly1305;
-use rand_core::OsRng;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
@@ -274,7 +273,10 @@ impl std::fmt::Debug for NoiseParams {
             .field("peer_static_public", &self.peer_static_public)
             .field("static_shared", &"<redacted>")
             .field("sending_mac1_key", &self.sending_mac1_key)
-            .field("preshared_key", &self.preshared_key)
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -285,6 +287,9 @@ struct HandshakeInitSentState {
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
     time_sent: Instant,
+    /// The preshared key this initiation was sent with. The response to it must be
+    /// processed with the same key, even if the key was replaced in the meantime.
+    preshared_key: Option<[u8; KEY_LEN]>,
 }
 
 impl std::fmt::Debug for HandshakeInitSentState {
@@ -330,6 +335,15 @@ pub struct Handshake {
     // TODO: make TimeStamper a singleton
     stamper: TimeStamper,
     pub(super) last_rtt: Option<u32>,
+}
+
+impl std::fmt::Debug for Handshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handshake")
+            .field("params", &self.params)
+            .field("in_progress", &self.is_in_progress())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Default)]
@@ -428,6 +442,23 @@ impl NoiseParams {
 
         self.static_shared = self.static_private.diffie_hellman(&self.peer_static_public);
     }
+
+    /// Replace the preshared key used by subsequent handshakes. The old key is wiped.
+    fn set_preshared_key(&mut self, preshared_key: Option<[u8; KEY_LEN]>) {
+        if let Some(old) = self.preshared_key.as_mut() {
+            wipe_key(old);
+        }
+        self.preshared_key = preshared_key;
+    }
+}
+
+/// Overwrite a key with zeros in a way the compiler will not elide.
+fn wipe_key(key: &mut [u8; KEY_LEN]) {
+    for b in key.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference to a u8.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 impl Handshake {
@@ -499,6 +530,12 @@ impl Handshake {
         public_key: x25519::PublicKey,
     ) {
         self.params.set_static_private(private_key, public_key)
+    }
+
+    /// Replace the preshared key used by subsequent handshakes. A handshake initiation that
+    /// is already in flight completes with the key it was sent with.
+    pub(crate) fn set_preshared_key(&mut self, preshared_key: Option<[u8; KEY_LEN]>) {
+        self.params.set_preshared_key(preshared_key)
     }
 
     pub(super) fn receive_handshake_initialization<'a>(
@@ -632,10 +669,8 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(
-            &chaining_key,
-            &self.params.preshared_key.unwrap_or([0u8; 32])[..],
-        );
+        // The key the initiation was sent with, not the current one (see set_preshared_key).
+        let temp = b2s_hmac(&chaining_key, &state.preshared_key.unwrap_or([0u8; 32])[..]);
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
@@ -757,7 +792,7 @@ impl Handshake {
         let mut hash = INITIAL_CHAIN_HASH;
         hash = b2s_hash(&hash, self.params.peer_static_public.as_bytes());
         // initiator.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random();
         // msg.message_type = 1
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&super::HANDSHAKE_INIT.to_le_bytes());
@@ -809,6 +844,7 @@ impl Handshake {
                 hash,
                 ephemeral_private,
                 time_sent: time_now,
+                preshared_key: self.params.preshared_key,
             }),
         );
 
@@ -843,7 +879,7 @@ impl Handshake {
         let (encrypted_nothing, _) = rest.split_at_mut(16);
 
         // responder.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::ReusableSecret::random_from_rng(OsRng);
+        let ephemeral_private = x25519::ReusableSecret::random();
         let local_index = self.inc_index();
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
@@ -952,6 +988,42 @@ mod tests {
     }
 
     #[test]
+    fn noise_params_debug_redacts_the_preshared_key() {
+        let secret = x25519::StaticSecret::random();
+        let public = x25519::PublicKey::from(&secret);
+        let peer = x25519::PublicKey::from(&x25519::StaticSecret::random());
+        let psk = [0xA7u8; KEY_LEN];
+        let mut params = NoiseParams::new(secret, public, peer, Some(psk));
+        for s in [format!("{:?}", params), format!("{:#?}", params)] {
+            let compact: String = s.split_whitespace().collect();
+            assert!(
+                !compact.to_lowercase().contains("a7a7a7a7a7a7a7a7"),
+                "{}",
+                s
+            );
+            assert!(
+                !compact.contains("167,167,167,167,167,167,167,167"),
+                "{}",
+                s
+            );
+            assert!(
+                compact.contains("preshared_key:Some(\"<redacted>\""),
+                "{}",
+                s
+            );
+        }
+        params.set_preshared_key(None);
+        assert!(format!("{:?}", params).contains("preshared_key: None"));
+    }
+
+    #[test]
+    fn wipe_key_zeroes_the_key() {
+        let mut key = [0xA7u8; KEY_LEN];
+        wipe_key(&mut key);
+        assert_eq!(key, [0u8; KEY_LEN]);
+    }
+
+    #[test]
     fn symmetric_chacha20_seal_open() {
         let aad: [u8; 32] = Default::default();
         let key: [u8; 32] = Default::default();
@@ -1050,7 +1122,7 @@ mod tests {
 
     #[test]
     fn small_order_points_produce_a_zero_shared_secret() {
-        let secret = x25519::StaticSecret::random_from_rng(OsRng);
+        let secret = x25519::StaticSecret::random();
 
         for point in SMALL_ORDER_POINTS {
             let shared = secret.diffie_hellman(&x25519::PublicKey::from(point));
@@ -1062,9 +1134,9 @@ mod tests {
 
     #[test]
     fn handshake_initiation_rejects_non_contributory_peer_ephemeral_key() {
-        let responder_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let responder_private = x25519::StaticSecret::random();
         let responder_public = x25519::PublicKey::from(&responder_private);
-        let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let peer_private = x25519::StaticSecret::random();
         let peer_public = x25519::PublicKey::from(&peer_private);
 
         for point in SMALL_ORDER_POINTS {
@@ -1117,9 +1189,9 @@ mod tests {
 
     #[test]
     fn handshake_response_rejects_non_contributory_peer_ephemeral_key() {
-        let static_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let static_private = x25519::StaticSecret::random();
         let static_public = x25519::PublicKey::from(&static_private);
-        let peer_private = x25519::StaticSecret::random_from_rng(OsRng);
+        let peer_private = x25519::StaticSecret::random();
         let peer_public = x25519::PublicKey::from(&peer_private);
 
         let mut handshake = Handshake::new(static_private, static_public, peer_public, 0, None);
