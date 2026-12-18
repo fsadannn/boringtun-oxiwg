@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   16 bytes without going over it (whitepaper 5.4.6, like Linux and wireguard-go). Off by default
 - `Tunn::set_preshared_key`: change the PSK without dropping sessions; the next handshake uses
   it, an initiation in flight finishes with the old one, the old key is wiped (upstream PR #505)
+- `Tunn::time_since_last_received`: time since the last authenticated packet from the peer
+  (upstream PR #392)
 - `Debug` for `Tunn` and `Handshake` without key material; `NoiseParams` no longer prints the
   PSK (upstream PR #505)
 

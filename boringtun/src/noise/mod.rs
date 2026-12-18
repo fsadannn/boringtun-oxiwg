@@ -755,6 +755,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "mock-instant")]
+    fn time_since_last_received() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        assert!(my_tun.time_since_last_received().is_none());
+        let init = create_handshake_init(&mut my_tun);
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        assert!(my_tun.time_since_last_received().unwrap() < Duration::from_secs(1));
+
+        mock_instant::MockClock::advance(Duration::from_secs(5));
+        let mut dst = vec![0u8; 2048];
+        my_tun.update_timers(&mut dst);
+        their_tun.update_timers(&mut dst);
+        let quiet = my_tun.time_since_last_received().unwrap();
+        assert!(quiet >= Duration::from_secs(5), "{quiet:?}");
+
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+        assert!(my_tun.time_since_last_received().unwrap() < Duration::from_secs(1));
+    }
+
+    #[test]
     fn padded_packets_with_mtu() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
         my_tun.set_mtu(Some(1420));
