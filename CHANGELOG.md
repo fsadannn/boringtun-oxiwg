@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PSK (upstream PR #505)
 
 ### Changed
+- this repository's builds use curve25519-dalek's `fiat` backend (`.cargo/config.toml`)
 - `rand_core` replaced by `getrandom` 0.4 for the system RNG; secrets use x25519-dalek's
   `random()`. The re-exported `x25519` types are now x25519-dalek 3's
 

@@ -1,0 +1,5 @@
+# Build curve25519-dalek with its `fiat` backend: field arithmetic generated and formally
+# verified by fiat-crypto. OxiWG ships with it, so this repository's tests and benchmarks use
+# it too. Cargo ignores this when RUSTFLAGS is set in the environment; add the flag there.
+[build]
+rustflags = ['--cfg=curve25519_dalek_backend="fiat"']
