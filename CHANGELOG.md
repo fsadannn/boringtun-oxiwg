@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batch. A handed-out session refuses to work after REJECT_AFTER_TIME
 - `Tunn::set_mtu`: once the MTU is known, outgoing packets are padded with zeros to a multiple of
   16 bytes without going over it (whitepaper 5.4.6, like Linux and wireguard-go). Off by default
+- `Tunn::set_preshared_key`: change the PSK without dropping sessions; the next handshake uses
+  it, an initiation in flight finishes with the old one, the old key is wiped (upstream PR #505)
+- `Debug` for `Tunn` and `Handshake` without key material; `NoiseParams` no longer prints the
+  PSK (upstream PR #505)
 
 ### Changed
 - `rand_core` replaced by `getrandom` 0.4 for the system RNG; secrets use x25519-dalek's
