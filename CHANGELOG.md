@@ -5,6 +5,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-oxiwg.3]
+
 ### Security
 - x25519-dalek 3 / curve25519-dalek 5 (fixes RUSTSEC-2026-0620 in curve25519-dalek 4's AVX-512
   backend; x25519 itself was not affected)
@@ -27,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - this repository's builds use curve25519-dalek's `fiat` backend (`.cargo/config.toml`)
 - `rand_core` replaced by `getrandom` 0.4 for the system RNG; secrets use x25519-dalek's
   `random()`. The re-exported `x25519` types are now x25519-dalek 3's
+- regression test for upstream issue #495 (one-way deaf sessions after a handshake); not
+  reproduced, see FORK.md
 
 ## [0.8.0-oxiwg.2]
 
