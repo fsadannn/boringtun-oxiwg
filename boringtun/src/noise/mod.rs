@@ -74,6 +74,8 @@ pub struct Tunn {
     tx_bytes: usize,
     rx_bytes: usize,
     rate_limiter: Arc<RateLimiter>,
+    /// Tunnel MTU for padding outgoing packets to 16 bytes; 0 = unknown, no padding.
+    mtu: usize,
 }
 
 type MessageType = u32;
@@ -223,6 +225,17 @@ impl Tunn {
             rate_limiter: rate_limiter.unwrap_or_else(|| {
                 Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
             }),
+            mtu: 0,
+        }
+    }
+
+    /// Sets the MTU of the tunnel interface. Outgoing packets are then padded with zeros to a
+    /// multiple of 16 bytes without going over it (WireGuard whitepaper 5.4.6), which hides
+    /// their exact length. `None` (the default) sends them unpadded.
+    pub fn set_mtu(&mut self, mtu: Option<u16>) {
+        self.mtu = usize::from(mtu.unwrap_or(0));
+        for s in self.sessions.iter().flatten() {
+            s.set_mtu(self.mtu);
         }
     }
 
@@ -338,6 +351,7 @@ impl Tunn {
 
         // Store new session in ring buffer
         let index = session.local_index();
+        session.set_mtu(self.mtu);
         self.sessions[index % N_SESSIONS] = Some(Arc::new(session));
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
@@ -370,6 +384,7 @@ impl Tunn {
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
+        session.set_mtu(self.mtu);
         self.sessions[index] = Some(Arc::new(session));
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
@@ -714,6 +729,27 @@ mod tests {
             .as_ref()
             .expect("a session is established")
             .set_sending_counter(counter);
+    }
+
+    #[test]
+    fn padded_packets_with_mtu() {
+        let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
+        my_tun.set_mtu(Some(1420));
+        let packet = create_ipv4_udp_packet();
+        assert_eq!(packet.len(), 32);
+        let mut packet = packet[..31].to_vec(); // 31 bytes of IP: padded to 32
+        packet[3] = 31; // IPv4 total length
+        let mut dst = vec![0u8; 2048];
+        let sent = match my_tun.encapsulate(&packet, &mut dst) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sent.len(), 32 + 32);
+        let mut out = vec![0u8; 2048];
+        match their_tun.decapsulate(None, &sent, &mut out) {
+            TunnResult::WriteToTunnelV4(p, _) => assert_eq!(p, &packet[..]),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
