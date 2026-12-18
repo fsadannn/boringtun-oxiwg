@@ -18,6 +18,11 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 
 - Edition 2021, `publish = false`, version `0.8.0-oxiwg.N`. Releases are git tags `v<version>`.
 - The "Checks" workflow runs only when started by hand.
+- `.cargo/config.toml` builds curve25519-dalek with its formally verified `fiat` backend
+  (`--cfg curve25519_dalek_backend="fiat"`), the one OxiWG ships, so tests and benchmarks here
+  use it too. It is a compiler flag, not a Cargo feature: a library cannot turn it on for its
+  users, so OxiWG sets it itself. About 12% slower per X25519 operation (≈48 µs instead of
+  ≈42 µs on x86-64), a few tens of µs per handshake.
 - Added an OSV-Scanner workflow (official image `ghcr.io/google/osv-scanner`, pinned) that runs
   on pushes to `master`, on pull requests and weekly. Accepted advisories live in
   `osv-scanner.toml`, like in OxiWG.
