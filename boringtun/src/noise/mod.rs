@@ -776,6 +776,105 @@ mod tests {
         assert!(my_tun.time_since_last_received().unwrap() < Duration::from_secs(1));
     }
 
+    /// Delivers datagrams between two tunnels until no more are produced. Returns how many IP
+    /// packets each side received (index 0: `peers[0]`).
+    #[cfg(feature = "mock-instant")]
+    fn deliver(peers: [&mut Tunn; 2], mut wire: Vec<(usize, Vec<u8>)>) -> [usize; 2] {
+        let mut got = [0usize; 2];
+        let [a, b] = peers;
+        let tuns = [a, b];
+        let mut dst = vec![0u8; 2048];
+        while let Some((to, datagram)) = wire.pop() {
+            let mut input = datagram;
+            loop {
+                match tuns[to].decapsulate(None, &input, &mut dst) {
+                    TunnResult::WriteToNetwork(out) => wire.push((1 - to, out.to_vec())),
+                    TunnResult::WriteToTunnelV4(..) | TunnResult::WriteToTunnelV6(..) => {
+                        got[to] += 1
+                    }
+                    _ => break,
+                }
+                // Repeat with an empty datagram to flush packets queued during a handshake.
+                input = Vec::new();
+            }
+        }
+        got
+    }
+
+    /// Upstream issue #495 reported 0.7.1 sessions going one-way deaf 15-30 s after each
+    /// handshake (client keepalive 25 s, update_timers every 250 ms, steady traffic). Run that
+    /// pattern for 10 minutes of mocked time, across several rekeys, and check that traffic
+    /// keeps flowing both ways all the time.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn no_one_way_deaf_windows_across_rekeys() {
+        let client_key = x25519_dalek::StaticSecret::random();
+        let server_key = x25519_dalek::StaticSecret::random();
+        let client_pub = x25519_dalek::PublicKey::from(&client_key);
+        let server_pub = x25519_dalek::PublicKey::from(&server_key);
+        let mut client = Tunn::new(client_key, server_pub, None, Some(25), 1, None);
+        let mut server = Tunn::new(server_key, client_pub, None, None, 2, None);
+        client.set_mtu(Some(1420));
+        server.set_mtu(Some(1420));
+
+        let tick = Duration::from_millis(250);
+        let ticks = 4 * 600;
+        let (mut sent, mut got) = ([0usize; 2], [0usize; 2]);
+        let mut last_heard = [0usize; 2];
+        let mut longest_silence = [0usize; 2];
+        let mut handshakes = 0;
+        let mut dst = vec![0u8; 2048];
+        for t in 0..ticks {
+            mock_instant::MockClock::advance(tick);
+            let mut wire = Vec::new();
+            for (i, tun) in [&mut client, &mut server].into_iter().enumerate() {
+                if let TunnResult::WriteToNetwork(out) = tun.update_timers(&mut dst) {
+                    if matches!(
+                        Tunn::parse_incoming_packet(out),
+                        Ok(Packet::HandshakeInit(_))
+                    ) {
+                        handshakes += 1;
+                    }
+                    wire.push((1 - i, out.to_vec()));
+                }
+            }
+            // The client sends a request every tick, the server answers each one.
+            let packet = create_ipv4_udp_packet();
+            if let TunnResult::WriteToNetwork(out) = client.encapsulate(&packet, &mut dst) {
+                wire.push((1, out.to_vec()));
+            }
+            sent[1] += 1;
+            let before = got;
+            let r = deliver([&mut client, &mut server], wire);
+            got[0] += r[0];
+            got[1] += r[1];
+            let answers = got[1] - before[1];
+            let mut wire = Vec::new();
+            for _ in 0..answers {
+                if let TunnResult::WriteToNetwork(out) = server.encapsulate(&packet, &mut dst) {
+                    wire.push((0, out.to_vec()));
+                }
+                sent[0] += 1;
+            }
+            let r = deliver([&mut client, &mut server], wire);
+            got[0] += r[0];
+            got[1] += r[1];
+            for i in 0..2 {
+                if got[i] > before[i] {
+                    last_heard[i] = t;
+                }
+                longest_silence[i] = longest_silence[i].max(t - last_heard[i]);
+            }
+        }
+        // 10 minutes at REKEY_AFTER_TIME (120 s): several handshakes happened.
+        assert!(handshakes >= 4, "only {handshakes} handshakes");
+        assert_eq!(got, sent, "packets lost");
+        assert!(
+            longest_silence.iter().all(|&s| s <= 1),
+            "a side went quiet for {longest_silence:?} ticks"
+        );
+    }
+
     #[test]
     fn padded_packets_with_mtu() {
         let (mut my_tun, mut their_tun) = create_two_tuns_and_handshake();
