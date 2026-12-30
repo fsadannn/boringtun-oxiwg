@@ -197,6 +197,17 @@ impl Tunn {
 
         {
             if self.handshake.is_expired() {
+                // Giving up on a handshake doesn't stop the persistent
+                // keepalive: when it is next due it starts a new round of attempts, so
+                // the tunnel recovers without waiting for a packet to send.
+                if persistent_keepalive > 0
+                    && self.timers.last_persistent_keepalive.is_none_or(|last| {
+                        now - last >= Duration::from_secs(persistent_keepalive as _)
+                    })
+                {
+                    tracing::debug!("HANDSHAKE(PERSISTENT_KEEPALIVE)");
+                    return self.format_handshake_initiation(dst, false);
+                }
                 return TunnResult::Err(WireGuardError::ConnectionExpired);
             }
 
