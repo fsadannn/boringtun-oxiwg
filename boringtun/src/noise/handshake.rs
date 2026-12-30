@@ -203,7 +203,10 @@ impl TimeStamper {
 
     /// Take time reading and generate a 12 byte timestamp
     pub fn stamp(&self) -> [u8; 12] {
-        const TAI64_BASE: u64 = (1u64 << 62) + 37;
+        // Not today's TAI - UTC (37 s): every other implementation (Linux, WireGuardNT,
+        // wireguard-go) adds 10, and a peer refuses a handshake older than the last one it saw.
+        // With 37, whoever used the same key right after this one was refused for 27 s.
+        const TAI64_BASE: u64 = (1u64 << 62) + 10;
         let mut ext_stamp = [0u8; 12];
         let stamp = Instant::now().duration_since(self.instant_at_start) + self.duration_at_start;
         ext_stamp[0..8].copy_from_slice(&(stamp.as_secs() + TAI64_BASE).to_be_bytes());
@@ -1050,6 +1053,20 @@ mod tests {
 
         aead_chacha20_open(&mut [], &key, counter, &encrypted_nothing, &aad)
             .expect("Should open what we just sealed");
+    }
+
+    #[test]
+    fn timestamp_seconds_match_other_implementations() {
+        let now = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let before = now();
+        let stamp = TimeStamper::new().stamp();
+        let secs = u64::from_be_bytes(stamp[..8].try_into().unwrap());
+        assert!((before..=now()).contains(&(secs - 0x4000_0000_0000_000a)));
     }
 
     #[test]

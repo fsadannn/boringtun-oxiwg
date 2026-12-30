@@ -62,6 +62,7 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 | PR #505 | `Tunn::set_preshared_key` (PSK rotation without dropping sessions); PSK redacted in `Debug`. Tests sleep past the 2^24 ns timestamp rounding | 0.8.0-oxiwg.3 |
 | PR #509 | Random 0-333 ms delay before each handshake retry | 0.8.0-oxiwg.4 |
 | own fix (not reported upstream) | Persistent keepalive starts a new handshake after REKEY_ATTEMPT_TIME without an answer, instead of going silent | 0.8.0-oxiwg.4 |
+| own fix (not reported upstream) | Handshake timestamps offset by 10 s like every other implementation, not 37 | 0.8.0-oxiwg.4 |
 
 ## Upstream issues looked at
 
