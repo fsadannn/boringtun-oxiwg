@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "boringtun"
-version = "0.8.0-oxiwg.3"
+version = "0.8.0-oxiwg.4"
 dependencies = [
  "aead",
  "blake2",
