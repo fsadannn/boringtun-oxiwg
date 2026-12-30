@@ -647,7 +647,7 @@ fn check_decapsulated_packet(packet: &mut [u8]) -> TunnResult<'_> {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "mock-instant")]
-    use crate::noise::timers::{REKEY_AFTER_TIME, REKEY_TIMEOUT};
+    use crate::noise::timers::{MAX_JITTER_MS, REKEY_AFTER_TIME, REKEY_TIMEOUT};
 
     use super::*;
 
@@ -1041,8 +1041,50 @@ mod tests {
         let packet = Tunn::parse_incoming_packet(&init).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
 
-        mock_instant::MockClock::advance(REKEY_TIMEOUT);
+        mock_instant::MockClock::advance(
+            REKEY_TIMEOUT + Duration::from_millis(MAX_JITTER_MS.into()),
+        );
         update_timer_results_in_handshake(&mut my_tun)
+    }
+
+    /// Runs `secs` of mocked time against a peer that never answers, one timer call every
+    /// `step`, and returns when each handshake initiation went out.
+    #[cfg(feature = "mock-instant")]
+    fn initiations_without_answer(tun: &mut Tunn, step: Duration, secs: u64) -> Vec<Duration> {
+        let mut dst = vec![0u8; 2048];
+        let mut now = Duration::ZERO;
+        let mut sent = Vec::new();
+        while now < Duration::from_secs(secs) {
+            mock_instant::MockClock::advance(step);
+            now += step;
+            if let TunnResult::WriteToNetwork(out) = tun.update_timers(&mut dst) {
+                assert!(matches!(
+                    Tunn::parse_incoming_packet(out),
+                    Ok(Packet::HandshakeInit(_))
+                ));
+                sent.push(now);
+            }
+        }
+        sent
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn handshake_retries_have_jitter() {
+        let mut gaps = Vec::new();
+        for _ in 0..5 {
+            let (mut my_tun, _their_tun) = create_two_tuns();
+            create_handshake_init(&mut my_tun);
+            let sent = initiations_without_answer(&mut my_tun, Duration::from_millis(1), 80);
+            assert!(sent.len() >= 14, "{sent:?}");
+            gaps.extend(sent.windows(2).map(|w| w[1] - w[0]));
+        }
+        let max = REKEY_TIMEOUT + Duration::from_millis(MAX_JITTER_MS.into());
+        assert!(
+            gaps.iter().all(|g| (REKEY_TIMEOUT..=max).contains(g)),
+            "{gaps:?}"
+        );
+        assert!(gaps.iter().any(|g| *g != gaps[0]), "{gaps:?}");
     }
 
     #[test]

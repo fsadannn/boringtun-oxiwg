@@ -5,6 +5,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- random delay of 0-333 ms before each handshake retry, as the whitepaper (6.1), Linux and
+  wireguard-go do (upstream PR #509)
+
 ## [0.8.0-oxiwg.3]
 
 ### Security

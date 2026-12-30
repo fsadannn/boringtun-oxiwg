@@ -60,6 +60,7 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 | issue #53 (own fix) | Handshake timestamp rounded down to 2^24 ns | 0.8.0-oxiwg.2 |
 | PR #392 | `Tunn::time_since_last_received` | 0.8.0-oxiwg.3 |
 | PR #505 | `Tunn::set_preshared_key` (PSK rotation without dropping sessions); PSK redacted in `Debug`. Tests sleep past the 2^24 ns timestamp rounding | 0.8.0-oxiwg.3 |
+| PR #509 | Random 0-333 ms delay before each handshake retry | unreleased |
 
 ## Upstream issues looked at
 
