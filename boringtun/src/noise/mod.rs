@@ -6,6 +6,8 @@ pub mod handshake;
 pub mod rate_limiter;
 
 mod parallel;
+#[cfg(test)]
+mod security_tests;
 mod session;
 mod timers;
 
@@ -14,6 +16,7 @@ pub use session::Session;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
 use crate::noise::rate_limiter::RateLimiter;
+use crate::noise::session::REJECT_AFTER_MESSAGES;
 use crate::noise::timers::{TimerName, Timers};
 use crate::x25519;
 
@@ -294,6 +297,7 @@ impl Tunn {
         // path below.
         let written = self.sessions[current % N_SESSIONS]
             .as_ref()
+            .filter(|session| !session.is_expired())
             .and_then(|session| session.format_packet_data(src, dst).map(|p| p.len()));
         if let Some(written) = written {
             self.timer_tick(TimerName::TimeLastPacketSent);
@@ -305,10 +309,14 @@ impl Tunn {
             return TunnResult::WriteToNetwork(&mut dst[..written]);
         }
 
-        // Either no session is established or the current session has
+        // Either no session is established, or the current session is older than
+        // REJECT_AFTER_TIME (update_timers may not have dropped it yet), or it has
         // exhausted its REJECT_AFTER_MESSAGES nonce budget. Either way,
         // queue the packet and trigger a fresh handshake.
-        self.queue_packet(src);
+        // A keepalive only has to start the handshake, which ends with one.
+        if !src.is_empty() {
+            self.queue_packet(src);
+        }
         self.format_handshake_initiation(dst, false)
     }
 
@@ -346,7 +354,13 @@ impl Tunn {
         self.handle_verified_packet(packet, dst)
     }
 
-    pub(crate) fn handle_verified_packet<'a>(
+    /// Second half of [`Tunn::decapsulate`], for packets that `RateLimiter::verify_packet`
+    /// accepted.
+    ///
+    /// With several peers, finding out who sent a handshake initiation costs a Diffie-Hellman
+    /// (`parse_handshake_anon`). Verify the packet first, or anyone can make us do that work
+    /// with garbage. Never pass a packet that was not verified.
+    pub fn handle_verified_packet<'a>(
         &mut self,
         packet: Packet,
         dst: &'a mut [u8],
@@ -370,7 +384,19 @@ impl Tunn {
             remote_idx = p.sender_idx
         );
 
-        let (packet, session) = self.handshake.receive_handshake_initialization(p, dst)?;
+        self.handshake.check_peer_key()?;
+
+        let (packet, session) = {
+            // The peer hasn't confirmed the new session yet, and may never do: keep the current one.
+            let busy = self.sessions[self.current % N_SESSIONS]
+                .as_ref()
+                .map(|s| s.index());
+            self.handshake
+                .receive_handshake_initialization(p, dst, busy)?
+        };
+
+        // The session's age counts from now, not from the last timer call
+        self.timers.refresh();
 
         // Store new session in ring buffer
         let index = session.local_index();
@@ -404,6 +430,9 @@ impl Tunn {
         let keepalive_packet = session
             .format_packet_data(&[], dst)
             .expect("freshly established session must accept the keepalive");
+        // The session's age counts from now, not from the last timer call
+        self.timers.refresh();
+
         // Store new session in ring buffer
         let l_idx = session.local_index();
         let index = l_idx % N_SESSIONS;
@@ -429,7 +458,8 @@ impl Tunn {
         );
 
         self.handshake.receive_cookie_reply(p)?;
-        self.timer_tick(TimerName::TimeLastPacketReceived);
+        // Not TimeLastPacketReceived: anyone who sees our handshake can make this message, so it
+        // doesn't prove that the peer is alive.
         self.timer_tick(TimerName::TimeCookieReceived);
 
         tracing::debug!("Did set cookie");
@@ -463,20 +493,25 @@ impl Tunn {
         let idx = r_idx % N_SESSIONS;
 
         // Get the (probably) right session
-        let decapsulated_packet = {
-            let session = self.sessions[idx].as_ref();
+        let len = {
+            let session = self.sessions[idx].as_ref().filter(|s| !s.is_expired());
             let session = session.ok_or_else(|| {
                 tracing::trace!(message = "No current session available", remote_idx = r_idx);
                 WireGuardError::NoCurrentSession
             })?;
-            session.receive_packet_data(packet, dst)?
+            session.receive_packet_data(packet, dst)?.len()
         };
 
         self.set_current_session(r_idx);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
 
-        Ok(self.validate_decapsulated_packet(decapsulated_packet))
+        if len == 0 {
+            // A keepalive, which is also how the peer confirms a session it started: packets that
+            // were waiting for one can go now.
+            return Ok(self.send_queued_packet(dst));
+        }
+        Ok(self.validate_decapsulated_packet(&mut dst[..len]))
     }
 
     /// Formats a new handshake initiation message and store it in dst. If force_resend is true will send
@@ -486,15 +521,23 @@ impl Tunn {
         dst: &'a mut [u8],
         force_resend: bool,
     ) -> TunnResult<'a> {
-        if self.handshake.is_in_progress() && !force_resend {
+        // The last timer call may be long ago (a phone that was asleep), so an attempt that should
+        // have ended may still look in progress: start a new one instead of waiting for it.
+        self.timers.refresh();
+        let in_progress = self.handshake.is_in_progress() && !self.timers.attempt_is_over();
+        if in_progress && !force_resend {
             return TunnResult::Done;
+        }
+
+        if let Err(e) = self.handshake.check_peer_key() {
+            return TunnResult::Err(e);
         }
 
         if self.handshake.is_expired() {
             self.timers.clear();
         }
 
-        let starting_new_handshake = !self.handshake.is_in_progress();
+        let starting_new_handshake = !in_progress;
 
         match self.handshake.format_handshake_initiation(dst) {
             Ok(packet) => {
@@ -523,6 +566,18 @@ impl Tunn {
 
     /// Get a packet from the queue, and try to encapsulate it
     fn send_queued_packet<'a>(&mut self, dst: &'a mut [u8]) -> TunnResult<'a> {
+        // Leave it there without a session to send it with. Starting a handshake from here would
+        // discard the one in flight: if both sides start one at once, each would drop the
+        // handshake the other is answering, time after time.
+        let ready = self.packet_queue.front().is_some_and(|packet| {
+            packet.len() + DATA_OVERHEAD_SZ <= dst.len()
+                && self.sessions[self.current % N_SESSIONS]
+                    .as_ref()
+                    .is_some_and(|s| !s.is_expired() && s.sending_counter() < REJECT_AFTER_MESSAGES)
+        });
+        if !ready {
+            return TunnResult::Done;
+        }
         if let Some(packet) = self.dequeue_packet() {
             match self.encapsulate(&packet, dst) {
                 TunnResult::Err(_) => {
@@ -634,7 +689,8 @@ fn check_decapsulated_packet(packet: &mut [u8]) -> TunnResult<'_> {
         _ => return TunnResult::Err(WireGuardError::InvalidPacket),
     };
 
-    if computed_len > packet.len() {
+    // An IPv4 length shorter than the header is not a packet (for IPv6 it can't happen).
+    if computed_len > packet.len() || computed_len < IPV4_MIN_HEADER_SIZE {
         return TunnResult::Err(WireGuardError::InvalidPacket);
     }
 

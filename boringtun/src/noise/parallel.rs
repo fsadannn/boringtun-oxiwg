@@ -62,7 +62,11 @@ impl Tunn {
     /// `data_bytes` is the total length of the IP packets returned (0 if the batch held only
     /// keepalives). Call it only if at least one packet was opened successfully.
     pub fn note_received(&mut self, session_index: u32, data_bytes: usize) {
-        self.set_current_session(session_index as usize);
+        // The session may have expired or been replaced while its packets were being decrypted;
+        // its place in the ring is then empty or belongs to another one.
+        if self.receiving_session(session_index).is_some() {
+            self.set_current_session(session_index as usize);
+        }
         self.timer_tick(TimerName::TimeLastPacketReceived);
         if data_bytes > 0 {
             self.timer_tick(TimerName::TimeLastDataPacketReceived);

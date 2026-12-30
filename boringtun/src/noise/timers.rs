@@ -24,6 +24,8 @@ pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest random delay added to REKEY_TIMEOUT, in milliseconds
 pub(crate) const MAX_JITTER_MS: u32 = 333;
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Oldest initiation whose response is still accepted
+pub(crate) const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
@@ -80,6 +82,16 @@ impl Timers {
             last_persistent_keepalive: None,
             should_reset_rr: reset_rr,
         }
+    }
+
+    /// Whether the handshake in progress began more than REKEY_ATTEMPT_TIME ago.
+    pub(super) fn attempt_is_over(&self) -> bool {
+        self[TimeCurrent] - self[TimeLastHandshakeStarted] >= REKEY_ATTEMPT_TIME
+    }
+
+    /// Brings the current time up to date between calls to `update_timers`.
+    pub(super) fn refresh(&mut self) {
+        self[TimeCurrent] = Instant::now().duration_since(self.time_started);
     }
 
     fn is_initiator(&self) -> bool {
@@ -335,7 +347,9 @@ impl Tunn {
             return self.encapsulate(&[], dst);
         }
 
-        TunnResult::Done
+        // Packets that were waiting for a session usually leave when the handshake ends; this
+        // is for those that didn't (the peer confirmed it with data instead of a keepalive).
+        self.send_queued_packet(dst)
     }
 
     pub fn time_since_last_handshake(&self) -> Option<Duration> {
