@@ -73,7 +73,8 @@ impl RateLimiter {
         key
     }
 
-    /// Reset packet count (ideally should be called with a period of 1 second)
+    /// Reset packet count, if a second went by since the last time. Every handshake message does it
+    /// too, so calling this is optional.
     pub fn reset_count(&self) {
         // The rate limiter is not very accurate, but at the scale we care about it doesn't matter much
         let current_time = Instant::now();
@@ -108,6 +109,9 @@ impl RateLimiter {
     }
 
     fn is_under_load(&self) -> bool {
+        // `Tunn` only resets its own limiter. One shared by several tunnels would reach the limit
+        // once and then ask for cookies forever, unless its owner remembered to reset it.
+        self.reset_count();
         self.count.fetch_add(1, Ordering::SeqCst) >= self.limit
     }
 
@@ -189,5 +193,54 @@ impl RateLimiter {
         }
 
         Ok(packet)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many threads share a limiter in OxiWG. No cryptography from ring here, so Miri can check
+    /// it for data races too: `cargo +nightly miri test --features mock-instant rate_limiter`.
+    #[test]
+    fn many_threads_get_cookies_with_different_nonces() {
+        let public = crate::x25519::PublicKey::from([9; 32]);
+        let limiter = RateLimiter::new(&public, 1);
+        let mut msg = vec![0u8; crate::noise::HANDSHAKE_INIT_SZ];
+        msg[0] = 1;
+        let mac1_at = msg.len() - 32;
+        let mac1 = b2s_keyed_mac_16(&b2s_hash(LABEL_MAC1, public.as_bytes()), &msg[..mac1_at]);
+        msg[mac1_at..mac1_at + 16].copy_from_slice(&mac1);
+
+        let (threads, each) = if cfg!(miri) { (3, 3) } else { (4, 200) };
+        let nonces: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut nonces = Vec::new();
+                        for _ in 0..each {
+                            let mut dst = [0u8; crate::noise::COOKIE_REPLY_SZ];
+                            let from = Some(IpAddr::from([192, 0, 2, 1]));
+                            match limiter.verify_packet(from, &msg, &mut dst) {
+                                Ok(_) => {}
+                                Err(TunnResult::WriteToNetwork(c)) => {
+                                    nonces.push(c[8..32].to_vec())
+                                }
+                                Err(other) => panic!("{other:?}"),
+                            }
+                        }
+                        nonces
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect()
+        });
+        // Mostly cookies; at least the one the limit allows got through.
+        assert!(nonces.len() < threads * each && nonces.len() >= threads * each / 2);
+        let unique: std::collections::HashSet<_> = nonces.iter().collect();
+        assert_eq!(unique.len(), nonces.len());
     }
 }

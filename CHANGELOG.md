@@ -7,14 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.8.0-oxiwg.4]
 
+### Security
+Found in a review of the whole fork with tests, fuzzing, Miri and ThreadSanitizer. None of them
+exposes keys or traffic with a normal configuration.
+- a peer configured with a small-order public key (such as all zeros) is refused; anyone could log
+  in as that peer, unless it had a preshared key
+- a `RateLimiter` shared by several tunnels resets by itself every second. If its owner never called
+  `reset_count`, after `limit` handshake messages it asked for cookies forever
+- cookie replies, which anyone who sees a handshake can forge, no longer count as hearing from the
+  peer, and only one is accepted per message sent
+- a handshake flood can no longer make a waiting packet's handshake go to the attacker's address
+- inner IPv4 packets whose length field is shorter than the header are rejected
+- `REJECT_AFTER_TIME` is checked on every packet, not only when `update_timers` runs
+- the preshared key and the handshake's chaining key are wiped from memory when dropped; the crate
+  now forbids `unsafe` code
+- the nonce counter stays at its limit instead of moving on towards 2^64 (not reachable in practice)
+
 ### Added
+- `Tunn::handle_verified_packet` is public, to check a packet with `RateLimiter::verify_packet`
+  before spending a Diffie-Hellman on finding out which peer sent it
+- fuzz targets in `fuzz/`
 - random delay of 0-333 ms before each handshake retry, as the whitepaper (6.1), Linux and
   wireguard-go do (upstream PR #509)
 
 ### Fixed
+- a handshake started long after the last `update_timers` call (a phone waking up) was given up on
+  at once and its packet lost; sessions accepted then were dropped at once too
+- a handshake response that arrives more than 15 s after its initiation is refused: the peer's
+  session is about to expire, or already has
+- two sides starting a handshake at the same time discarded each other's, and could keep doing it
+- a session the peer has not confirmed yet no longer replaces the one in use
+- `note_received` for a session that expired meanwhile no longer stops the current one
+- creating a tunnel with the clock set before 1970 no longer panics
 - persistent keepalive keeps trying after a peer didn't answer for REKEY_ATTEMPT_TIME (90 s): it
   starts a new round of handshake attempts when next due, like Linux. Before, the tunnel stayed
   silent until there was a packet to send
+- handshake timestamps use the same offset as Linux, WireGuardNT and wireguard-go (10 s, not 37).
+  Switching from this implementation to one of those with the same key left the tunnel without
+  traffic for up to 27 s: the server took the new handshake for a replay
 
 ## [0.8.0-oxiwg.3]
 
