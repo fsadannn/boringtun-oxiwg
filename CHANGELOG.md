@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - persistent keepalive keeps trying after a peer didn't answer for REKEY_ATTEMPT_TIME (90 s): it
   starts a new round of handshake attempts when next due. Before, the tunnel stayed
   silent until there was a packet to send
+- handshake timestamps use the same offset as the other implementations (10 s, not 37).
+  Switching from this implementation to one of those with the same key left the tunnel without
+  traffic for up to 27 s: the server took the new handshake for a replay
 
 ## [0.8.0-oxiwg.3]
 
