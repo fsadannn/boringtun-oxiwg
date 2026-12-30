@@ -4,7 +4,7 @@
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
 use crate::noise::session::Session;
-use crate::noise::timers::MAX_JITTER_MS;
+use crate::noise::timers::{MAX_JITTER_MS, RESPONSE_TIMEOUT};
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
 use crate::x25519;
@@ -16,6 +16,7 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::Instant;
@@ -196,14 +197,18 @@ impl TimeStamper {
         TimeStamper {
             duration_at_start: SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap(),
+                // A clock set before 1970 (a dead RTC battery): start from zero, don't panic.
+                .unwrap_or_default(),
             instant_at_start: Instant::now(),
         }
     }
 
     /// Take time reading and generate a 12 byte timestamp
     pub fn stamp(&self) -> [u8; 12] {
-        const TAI64_BASE: u64 = (1u64 << 62) + 37;
+        // Not today's TAI - UTC (37 s): the other implementations add 10,
+        // and a peer refuses a handshake older than the last one it saw.
+        // With 37, whoever used the same key right after this one was refused for 27 s.
+        const TAI64_BASE: u64 = (1u64 << 62) + 10;
         let mut ext_stamp = [0u8; 12];
         let stamp = Instant::now().duration_since(self.instant_at_start) + self.duration_at_start;
         ext_stamp[0..8].copy_from_slice(&(stamp.as_secs() + TAI64_BASE).to_be_bytes());
@@ -266,6 +271,13 @@ struct NoiseParams {
     preshared_key: Option<[u8; KEY_LEN]>,
 }
 
+impl Drop for NoiseParams {
+    fn drop(&mut self) {
+        // The x25519 keys wipe themselves.
+        self.preshared_key.zeroize();
+    }
+}
+
 impl std::fmt::Debug for NoiseParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NoiseParams")
@@ -295,12 +307,19 @@ struct HandshakeInitSentState {
     retry_jitter: Duration,
 }
 
+impl Drop for HandshakeInitSentState {
+    fn drop(&mut self) {
+        self.chaining_key.zeroize();
+        self.preshared_key.zeroize();
+    }
+}
+
 impl std::fmt::Debug for HandshakeInitSentState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HandshakeInitSentState")
             .field("local_index", &self.local_index)
             .field("hash", &self.hash)
-            .field("chaining_key", &self.chaining_key)
+            .field("chaining_key", &"<redacted>")
             .field("ephemeral_private", &"<redacted>")
             .field("time_sent", &self.time_sent)
             .field("retry_jitter", &self.retry_jitter)
@@ -450,19 +469,10 @@ impl NoiseParams {
     /// Replace the preshared key used by subsequent handshakes. The old key is wiped.
     fn set_preshared_key(&mut self, preshared_key: Option<[u8; KEY_LEN]>) {
         if let Some(old) = self.preshared_key.as_mut() {
-            wipe_key(old);
+            old.zeroize();
         }
         self.preshared_key = preshared_key;
     }
-}
-
-/// Overwrite a key with zeros in a way the compiler will not elide.
-fn wipe_key(key: &mut [u8; KEY_LEN]) {
-    for b in key.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, exclusive reference to a u8.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 impl Handshake {
@@ -489,6 +499,17 @@ impl Handshake {
             stamper: TimeStamper::new(),
             cookies: Default::default(),
             last_rtt: None,
+        }
+    }
+
+    /// Refuses a peer whose configured public key is a small order point. DH with it is zero for
+    /// any private key, so anyone could pass for that peer (wireguard-go refuses too).
+    /// Checked before every handshake, sent or received.
+    pub(super) fn check_peer_key(&self) -> Result<(), WireGuardError> {
+        if self.params.static_shared.was_contributory() {
+            Ok(())
+        } else {
+            Err(WireGuardError::InvalidPublicKey)
         }
     }
 
@@ -527,6 +548,16 @@ impl Handshake {
     }
 
     // The index used is 24 bits for peer index, allowing for 16M active peers per server and 8 bits for cyclic session index
+    // `busy` is an index whose place in the ring of sessions must not be taken
+    fn inc_index_avoiding(&mut self, busy: Option<u32>) -> u32 {
+        let index = self.inc_index();
+        let slot = |i: u32| i as usize % super::N_SESSIONS;
+        match busy {
+            Some(busy) if slot(busy) == slot(index) => self.inc_index(),
+            _ => index,
+        }
+    }
+
     fn inc_index(&mut self) -> u32 {
         let index = self.next_index;
         let idx8 = index as u8;
@@ -552,7 +583,14 @@ impl Handshake {
         &mut self,
         packet: HandshakeInit,
         dst: &'a mut [u8],
+        busy_index: Option<u32>,
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
+        // Checked before anything changes: failing halfway would leave a handshake in progress
+        // that nothing retries.
+        if dst.len() < super::HANDSHAKE_RESP_SZ {
+            return Err(WireGuardError::DestinationBufferTooSmall);
+        }
+
         // initiator.chaining_key = HASH(CONSTRUCTION)
         let mut chaining_key = INITIAL_CHAIN_KEY;
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
@@ -635,7 +673,7 @@ impl Handshake {
             },
         );
 
-        self.format_handshake_response(dst)
+        self.format_handshake_response(dst, busy_index)
     }
 
     pub(super) fn receive_handshake_response(
@@ -648,6 +686,13 @@ impl Handshake {
             (_, HandshakeState::InitSent(s)) if s.local_index == packet.receiver_idx => (s, true),
             _ => return Err(WireGuardError::UnexpectedPacket),
         };
+
+        // The peer's session is as old as its answer. With timers running, an initiation is
+        // replaced twice before this; without them (a phone that was asleep) we would start using
+        // a session the peer is about to drop, or already has.
+        if state.time_sent.elapsed() > RESPONSE_TIMEOUT {
+            return Err(WireGuardError::UnexpectedPacket);
+        }
 
         let peer_index = packet.sender_idx;
         let local_index = state.local_index;
@@ -749,6 +794,8 @@ impl Handshake {
             .try_into()
             .map_err(|_| WireGuardError::InvalidPacket)?;
         self.cookies.write_cookie = Some(cookie);
+        // One reply per message sent: a captured reply can't be used again.
+        self.cookies.last_mac1 = None;
         Ok(())
     }
 
@@ -867,6 +914,7 @@ impl Handshake {
     fn format_handshake_response<'a>(
         &mut self,
         dst: &'a mut [u8],
+        busy_index: Option<u32>,
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
         if dst.len() < super::HANDSHAKE_RESP_SZ {
             return Err(WireGuardError::DestinationBufferTooSmall);
@@ -893,7 +941,7 @@ impl Handshake {
 
         // responder.ephemeral_private = DH_GENERATE()
         let ephemeral_private = x25519::ReusableSecret::random();
-        let local_index = self.inc_index();
+        let local_index = self.inc_index_avoiding(busy_index);
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&super::HANDSHAKE_RESP.to_le_bytes());
@@ -961,6 +1009,40 @@ impl Handshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::{Tunn, TunnResult};
+
+    /// With a small order point configured as the peer's key, DH(static, static) is known to
+    /// everyone: anyone could log in as that peer, and our initiations would show our public key.
+    #[test]
+    fn small_order_peer_static_key_is_refused() {
+        let victim_key = x25519::StaticSecret::random();
+        let victim_public = x25519::PublicKey::from(&victim_key);
+        let mut order_1 = [0u8; 32];
+        order_1[0] = 1;
+        for point in [[0u8; 32], order_1] {
+            let bad = x25519::PublicKey::from(point);
+            let mut victim = Tunn::new(victim_key.clone(), bad, None, None, 1, None);
+
+            // The attacker has no secret for `bad`, only the all-zero shared secret.
+            let any_key = x25519::StaticSecret::random();
+            let any_public = x25519::PublicKey::from(&any_key);
+            let mut attacker = Handshake::new(any_key, any_public, victim_public, 2 << 8, None);
+            attacker.params.static_public = bad;
+            attacker.params.static_shared = attacker.params.static_private.diffie_hellman(&bad);
+
+            let mut buf = [0u8; 148];
+            let init = attacker.format_handshake_initiation(&mut buf).unwrap();
+            let mut out = [0u8; 148];
+            assert!(matches!(
+                victim.decapsulate(None, init, &mut out),
+                TunnResult::Err(WireGuardError::InvalidPublicKey)
+            ));
+            assert!(matches!(
+                victim.format_handshake_initiation(&mut out, false),
+                TunnResult::Err(WireGuardError::InvalidPublicKey)
+            ));
+        }
+    }
 
     #[test]
     fn chacha20_seal_rfc7530_test_vector() {
@@ -1030,13 +1112,6 @@ mod tests {
     }
 
     #[test]
-    fn wipe_key_zeroes_the_key() {
-        let mut key = [0xA7u8; KEY_LEN];
-        wipe_key(&mut key);
-        assert_eq!(key, [0u8; KEY_LEN]);
-    }
-
-    #[test]
     fn symmetric_chacha20_seal_open() {
         let aad: [u8; 32] = Default::default();
         let key: [u8; 32] = Default::default();
@@ -1050,6 +1125,20 @@ mod tests {
 
         aead_chacha20_open(&mut [], &key, counter, &encrypted_nothing, &aad)
             .expect("Should open what we just sealed");
+    }
+
+    #[test]
+    fn timestamp_seconds_match_other_implementations() {
+        let now = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let before = now();
+        let stamp = TimeStamper::new().stamp();
+        let secs = u64::from_be_bytes(stamp[..8].try_into().unwrap());
+        assert!((before..=now()).contains(&(secs - 0x4000_0000_0000_000a)));
     }
 
     #[test]
@@ -1190,6 +1279,7 @@ mod tests {
             match handshake.receive_handshake_initialization(
                 handshake_init(&point, &encrypted_static, &encrypted_timestamp),
                 &mut response,
+                None,
             ) {
                 Err(WireGuardError::InvalidPublicKey) => (),
                 other => panic!(

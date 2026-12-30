@@ -248,7 +248,10 @@ impl Session {
         if sending_key_counter >= REJECT_AFTER_MESSAGES {
             // Per the WireGuard spec, this session has exhausted its nonce
             // budget and a rekey is mandatory before further traffic. Refuse
-            // to encrypt; the caller will trigger a new handshake.
+            // to encrypt; the caller will trigger a new handshake. Hold the counter
+            // there, so that refused packets can't take it past 2^64 and back to 0.
+            self.sending_key_counter
+                .store(REJECT_AFTER_MESSAGES, Ordering::Relaxed);
             return None;
         }
 
@@ -401,6 +404,64 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The replay window against the obvious model: a set of everything received so far.
+    #[test]
+    fn replay_window_matches_a_simple_model() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = |below: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % below
+        };
+        let rounds = if cfg!(miri) { 2 } else { 200 };
+        for round in 0..rounds {
+            let mut c = ReceivingKeyCounterValidator::default();
+            let mut seen = std::collections::HashSet::new();
+            let start = if round % 2 == 0 {
+                0
+            } else {
+                REJECT_AFTER_MESSAGES - 100_000
+            };
+            let mut next = 0u64; // one past the highest received
+            for _ in 0..2_000 {
+                let counter = match random(8) {
+                    0..=2 => next.max(start),
+                    3 => next.max(start) + random(5),
+                    4 => next.max(start) + random(200),
+                    5 if random(20) == 0 => next.max(start) + random(3 * N_BITS),
+                    _ => next.saturating_sub(random(N_BITS + 70)),
+                }
+                .min(REJECT_AFTER_MESSAGES - 1);
+                let good = counter + N_BITS >= next && !seen.contains(&counter);
+                assert_eq!(c.will_accept(counter).is_ok(), good, "{counter} at {next}");
+                assert_eq!(c.mark_did_receive(counter).is_ok(), good, "{counter}");
+                if good {
+                    seen.insert(counter);
+                    next = next.max(counter + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn padding_never_shrinks_or_passes_the_mtu() {
+        for mtu in [0, 1, 15, 16, 17, 1280, 1420, 65535] {
+            for len in (0..200)
+                .chain(1270..1290)
+                .chain(1410..1440)
+                .chain(65500..=65535)
+            {
+                let padded = padded_len(len, mtu);
+                assert!(padded >= len && padded < len + PADDING_MULTIPLE);
+                if len <= mtu {
+                    assert!(padded <= mtu, "{len} -> {padded}, MTU {mtu}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_replay_counter() {
         let mut c: ReceivingKeyCounterValidator = Default::default();

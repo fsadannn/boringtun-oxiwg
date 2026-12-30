@@ -6,6 +6,8 @@
 //!
 //! Fork of <https://github.com/cloudflare/boringtun>; see `FORK.md`.
 
+#![forbid(unsafe_code)]
+
 pub mod noise;
 
 #[cfg(not(feature = "mock-instant"))]
