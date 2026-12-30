@@ -4,6 +4,9 @@ name: Checks
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   checks:
     strategy:
