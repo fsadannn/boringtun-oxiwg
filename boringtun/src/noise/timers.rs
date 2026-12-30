@@ -21,6 +21,8 @@ pub(crate) const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
 pub(crate) const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest random delay added to REKEY_TIMEOUT, in milliseconds
+pub(crate) const MAX_JITTER_MS: u32 = 333;
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const COOKIE_EXPIRATION_TIME: Duration = Duration::from_secs(120);
 
@@ -195,6 +197,17 @@ impl Tunn {
 
         {
             if self.handshake.is_expired() {
+                // Like Linux, giving up on a handshake doesn't stop the persistent
+                // keepalive: when it is next due it starts a new round of attempts, so
+                // the tunnel recovers without waiting for a packet to send.
+                if persistent_keepalive > 0
+                    && self.timers.last_persistent_keepalive.is_none_or(|last| {
+                        now - last >= Duration::from_secs(persistent_keepalive as _)
+                    })
+                {
+                    tracing::debug!("HANDSHAKE(PERSISTENT_KEEPALIVE)");
+                    return self.format_handshake_initiation(dst, false);
+                }
                 return TunnResult::Err(WireGuardError::ConnectionExpired);
             }
 
@@ -214,7 +227,7 @@ impl Tunn {
                 return TunnResult::Err(WireGuardError::ConnectionExpired);
             }
 
-            if let Some(time_init_sent) = self.handshake.timer() {
+            if let Some((time_init_sent, retry_jitter)) = self.handshake.timer() {
                 // Handshake Initiation Retransmission
                 if now - handshake_started >= REKEY_ATTEMPT_TIME {
                     // After REKEY_ATTEMPT_TIME ms of trying to initiate a new handshake,
@@ -227,7 +240,7 @@ impl Tunn {
                     return TunnResult::Err(WireGuardError::ConnectionExpired);
                 }
 
-                if time_init_sent.elapsed() >= REKEY_TIMEOUT {
+                if time_init_sent.elapsed() >= REKEY_TIMEOUT + retry_jitter {
                     // We avoid using `time` here, because it can be earlier than `time_init_sent`.
                     // Once `checked_duration_since` is stable we can use that.
                     // A handshake initiation is retried after REKEY_TIMEOUT + jitter ms,

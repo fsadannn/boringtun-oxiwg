@@ -5,6 +5,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-oxiwg.4]
+
+### Added
+- random delay of 0-333 ms before each handshake retry, as the whitepaper (6.1), Linux and
+  wireguard-go do (upstream PR #509)
+
+### Fixed
+- persistent keepalive keeps trying after a peer didn't answer for REKEY_ATTEMPT_TIME (90 s): it
+  starts a new round of handshake attempts when next due, like Linux. Before, the tunnel stayed
+  silent until there was a packet to send
+
 ## [0.8.0-oxiwg.3]
 
 ### Security

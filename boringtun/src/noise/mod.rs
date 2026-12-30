@@ -647,7 +647,7 @@ fn check_decapsulated_packet(packet: &mut [u8]) -> TunnResult<'_> {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "mock-instant")]
-    use crate::noise::timers::{REKEY_AFTER_TIME, REKEY_TIMEOUT};
+    use crate::noise::timers::{MAX_JITTER_MS, REKEY_AFTER_TIME, REKEY_TIMEOUT};
 
     use super::*;
 
@@ -1041,8 +1041,116 @@ mod tests {
         let packet = Tunn::parse_incoming_packet(&init).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
 
-        mock_instant::MockClock::advance(REKEY_TIMEOUT);
+        mock_instant::MockClock::advance(
+            REKEY_TIMEOUT + Duration::from_millis(MAX_JITTER_MS.into()),
+        );
         update_timer_results_in_handshake(&mut my_tun)
+    }
+
+    /// Runs `secs` of mocked time against a peer that never answers, one timer call every
+    /// `step`, and returns when each handshake initiation went out.
+    #[cfg(feature = "mock-instant")]
+    fn initiations_without_answer(tun: &mut Tunn, step: Duration, secs: u64) -> Vec<Duration> {
+        let mut dst = vec![0u8; 2048];
+        let mut now = Duration::ZERO;
+        let mut sent = Vec::new();
+        while now < Duration::from_secs(secs) {
+            mock_instant::MockClock::advance(step);
+            now += step;
+            if let TunnResult::WriteToNetwork(out) = tun.update_timers(&mut dst) {
+                assert!(matches!(
+                    Tunn::parse_incoming_packet(out),
+                    Ok(Packet::HandshakeInit(_))
+                ));
+                sent.push(now);
+            }
+        }
+        sent
+    }
+
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn handshake_retries_have_jitter() {
+        let mut gaps = Vec::new();
+        for _ in 0..5 {
+            let (mut my_tun, _their_tun) = create_two_tuns();
+            create_handshake_init(&mut my_tun);
+            let sent = initiations_without_answer(&mut my_tun, Duration::from_millis(1), 80);
+            assert!(sent.len() >= 14, "{sent:?}");
+            gaps.extend(sent.windows(2).map(|w| w[1] - w[0]));
+        }
+        let max = REKEY_TIMEOUT + Duration::from_millis(MAX_JITTER_MS.into());
+        assert!(
+            gaps.iter().all(|g| (REKEY_TIMEOUT..=max).contains(g)),
+            "{gaps:?}"
+        );
+        assert!(gaps.iter().any(|g| *g != gaps[0]), "{gaps:?}");
+    }
+
+    /// A peer that is away for longer than REKEY_ATTEMPT_TIME: the persistent keepalive keeps
+    /// trying, and the tunnel comes back by itself once the peer answers.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn persistent_keepalive_retries_after_giving_up() {
+        let my_key = x25519::StaticSecret::random();
+        let their_key = x25519::StaticSecret::random();
+        let my_public = x25519::PublicKey::from(&my_key);
+        let their_public = x25519::PublicKey::from(&their_key);
+        let mut my_tun = Tunn::new(my_key, their_public, None, Some(25), 1, None);
+        let mut their_tun = Tunn::new(their_key, my_public, None, None, 2, None);
+        let step = Duration::from_millis(250);
+        let sent = initiations_without_answer(&mut my_tun, step, 600);
+
+        // Rounds of attempts for 90 s, then a pause of one keepalive interval.
+        let pauses: Vec<_> = sent
+            .windows(2)
+            .map(|w| w[1] - w[0])
+            .filter(|gap| *gap > Duration::from_secs(6))
+            .collect();
+        assert!(pauses.len() >= 4, "{sent:?}");
+        assert!(
+            pauses.iter().all(|gap| *gap <= Duration::from_secs(25 + 6)),
+            "{pauses:?}"
+        );
+
+        // Stop in the pause, with the handshake expired: the next keepalive reconnects.
+        let mut dst = vec![0u8; 2048];
+        while !my_tun.is_expired() {
+            mock_instant::MockClock::advance(step);
+            my_tun.update_timers(&mut dst);
+        }
+        let mut waited = Duration::ZERO;
+        let init = loop {
+            mock_instant::MockClock::advance(step);
+            waited += step;
+            assert!(waited <= Duration::from_secs(25), "no new attempt");
+            their_tun.update_timers(&mut []);
+            if let TunnResult::WriteToNetwork(out) = my_tun.update_timers(&mut dst) {
+                break out.to_vec();
+            }
+        };
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        assert!(carries_packet(&mut my_tun, &mut their_tun));
+        assert!(carries_packet(&mut their_tun, &mut my_tun));
+    }
+
+    /// Without a persistent keepalive nothing is sent after giving up, until there is a packet.
+    #[test]
+    #[cfg(feature = "mock-instant")]
+    fn no_retries_after_giving_up_without_keepalive() {
+        let (mut my_tun, _their_tun) = create_two_tuns();
+        create_handshake_init(&mut my_tun);
+        let sent = initiations_without_answer(&mut my_tun, Duration::from_millis(250), 600);
+        assert!(*sent.last().unwrap() < Duration::from_secs(90), "{sent:?}");
+        assert!(my_tun.is_expired());
+
+        let mut dst = vec![0u8; 2048];
+        assert!(matches!(
+            my_tun.encapsulate(&create_ipv4_udp_packet(), &mut dst),
+            TunnResult::WriteToNetwork(_)
+        ));
     }
 
     #[test]
