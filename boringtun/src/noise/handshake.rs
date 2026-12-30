@@ -4,6 +4,7 @@
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
 use crate::noise::session::Session;
+use crate::noise::timers::MAX_JITTER_MS;
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
 use crate::x25519;
@@ -290,6 +291,8 @@ struct HandshakeInitSentState {
     /// The preshared key this initiation was sent with. The response to it must be
     /// processed with the same key, even if the key was replaced in the meantime.
     preshared_key: Option<[u8; KEY_LEN]>,
+    /// Random extra delay (0-333 ms) added to REKEY_TIMEOUT before this initiation is retried
+    retry_jitter: Duration,
 }
 
 impl std::fmt::Debug for HandshakeInitSentState {
@@ -300,6 +303,7 @@ impl std::fmt::Debug for HandshakeInitSentState {
             .field("chaining_key", &self.chaining_key)
             .field("ephemeral_private", &"<redacted>")
             .field("time_sent", &self.time_sent)
+            .field("retry_jitter", &self.retry_jitter)
             .finish()
     }
 }
@@ -492,9 +496,15 @@ impl Handshake {
         !matches!(self.state, HandshakeState::None | HandshakeState::Expired)
     }
 
-    pub(crate) fn timer(&self) -> Option<Instant> {
+    /// When the pending initiation was sent, and the random jitter to add to
+    /// REKEY_TIMEOUT before retrying it.
+    pub(crate) fn timer(&self) -> Option<(Instant, Duration)> {
         match self.state {
-            HandshakeState::InitSent(HandshakeInitSentState { time_sent, .. }) => Some(time_sent),
+            HandshakeState::InitSent(HandshakeInitSentState {
+                time_sent,
+                retry_jitter,
+                ..
+            }) => Some((time_sent, retry_jitter)),
             _ => None,
         }
     }
@@ -845,6 +855,9 @@ impl Handshake {
                 ephemeral_private,
                 time_sent: time_now,
                 preshared_key: self.params.preshared_key,
+                retry_jitter: Duration::from_millis(u64::from(
+                    getrandom::u32().expect("system RNG failed") % (MAX_JITTER_MS + 1),
+                )),
             }),
         );
 
