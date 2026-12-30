@@ -37,6 +37,23 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
   `note_sent`/`note_received`). Handshakes and timers still go through `Tunn`.
 - Padding of data packets to 16 bytes, capped by the MTU given to `Tunn::set_mtu` (upstream
   left it as a TODO).
+- `noise/security_tests.rs`: one test per problem found in the security review of 2026-12-30.
+- `fuzz/`: two `cargo-fuzz` targets, in a workspace of their own. `tunnel` runs two tunnels over a
+  hostile network and checks that nothing is accepted twice, altered or forged, and that they
+  recover; `raw_packet` feeds arbitrary bytes to a busy tunnel.
+
+## Checking for bugs
+
+```sh
+cargo +nightly fuzz run --fuzz-dir fuzz tunnel -- -max_total_time=600
+cargo +nightly fuzz run --fuzz-dir fuzz raw_packet -- -max_total_time=600
+# Only the parts without ring, whose assembly Miri can't run
+MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test -p boringtun --lib \
+  --features mock-instant -- replay_ padding_ many_threads_get
+```
+
+Known limit: the session keys inside `ring` are not wiped from memory when a session ends (`ring`
+has no way to do it).
 
 ## Rules for following upstream
 
@@ -63,6 +80,8 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 | PR #509 | Random 0-333 ms delay before each handshake retry | 0.8.0-oxiwg.4 |
 | own fix (not reported upstream) | Persistent keepalive starts a new handshake after REKEY_ATTEMPT_TIME without an answer, instead of going silent | 0.8.0-oxiwg.4 |
 | own fix (not reported upstream) | Handshake timestamps offset by 10 s like every other implementation, not 37 | 0.8.0-oxiwg.4 |
+| own fixes (not reported upstream) | Security review of 2026-12-30, see `CHANGELOG.md`; adds an argument to `Handshake::receive_handshake_initialization` | 0.8.0-oxiwg.4 |
+| PR #454 (closed there) | `Tunn::handle_verified_packet` is public | 0.8.0-oxiwg.4 |
 
 ## Upstream issues looked at
 
