@@ -445,3 +445,62 @@ fn persistent_keepalive_counts_from_the_end_of_the_handshake() {
     );
     assert_next(&mut w, secs(25), A, Keepalive);
 }
+
+/// A persistent keepalive renews the session once it is 120 s old, so an idle initiator always
+/// has one.
+#[test]
+fn persistent_keepalive_keeps_a_session_alive() {
+    let mut w = World::new([Some(25), None]);
+    let mut started = Vec::new();
+    while w.now < secs(1200) {
+        w.run(TICK);
+        assert!(w.tuns[A].sending_session().is_some(), "at {:?}", w.now);
+        for (when, who, what) in w.log.drain(..) {
+            match (who, what) {
+                (A, Initiation) => started.push(when),
+                (A, Keepalive) | (B, Response) => {}
+                other => panic!("{other:?} at {when:?}"),
+            }
+        }
+    }
+    // Due at 25, 50, 75, 100 and 125 s, when the session is older than 120 s.
+    assert!(started.len() >= 9, "{started:?}");
+    let first = started[0];
+    assert!((secs(125)..secs(125) + SLACK).contains(&first), "{first:?}");
+}
+
+/// The passive keepalive too, but only for the side that started the session.
+#[test]
+fn passive_keepalive_renews_an_old_session() {
+    for (receiver, at, expected) in [
+        (A, 105, Keepalive),
+        (A, 115, Initiation),
+        (B, 115, Keepalive),
+    ] {
+        let mut w = World::new([None; 2]);
+        w.run(secs(at));
+        w.send_data(1 - receiver);
+        w.take_log();
+        assert_next(&mut w, secs(10), receiver, expected);
+    }
+}
+
+/// While nobody answers that handshake, the old session still carries data, up to its limit.
+#[test]
+fn old_session_works_while_it_is_being_renewed() {
+    let mut w = World::new([Some(25), None]);
+    w.run(secs(124));
+    w.up = [false, true]; // B's answers are lost
+    w.log.clear();
+    assert_next(&mut w, secs(1), A, Initiation);
+    while w.now < secs(179) {
+        w.log.clear();
+        w.send_data(A);
+        assert_eq!(w.take_log(), [(A, Data)], "at {:?}", w.now);
+        w.run(secs(1));
+    }
+    w.run(secs(2));
+    w.log.clear();
+    w.send_data(A);
+    assert_eq!(w.take_log(), []); // queued
+}

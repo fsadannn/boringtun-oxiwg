@@ -347,6 +347,17 @@ impl Tunn {
                         tracing::debug!("KEEPALIVE(PERSISTENT_KEEPALIVE)");
                         keepalive_required = true;
                     }
+
+                    // A keepalive is a packet too, so REKEY_AFTER_TIME applies to it: an idle
+                    // tunnel gets a new session before the old one is of no use. The handshake
+                    // takes the keepalive's place, and ends with one.
+                    if keepalive_required
+                        && self.timers.is_initiator()
+                        && now - session_established >= REKEY_AFTER_TIME
+                    {
+                        tracing::debug!("HANDSHAKE(REKEY_AFTER_TIME (on keepalive))");
+                        handshake_initiation_required = true;
+                    }
                 }
             }
         }
