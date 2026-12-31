@@ -595,16 +595,17 @@ impl Tunn {
 
     /// Push packet to the back of the queue
     fn queue_packet(&mut self, packet: &[u8]) {
-        if self.packet_queue.len() < MAX_QUEUE_DEPTH {
-            // Drop if too many are already in queue
-            self.packet_queue.push_back(packet.to_vec());
+        if self.packet_queue.len() >= MAX_QUEUE_DEPTH {
+            // Make room: the packet that waited longest is the least likely to be of use still
+            self.packet_queue.pop_front();
         }
+        self.packet_queue.push_back(packet.to_vec());
     }
 
     /// Push packet to the front of the queue
     fn requeue_packet(&mut self, packet: Vec<u8>) {
         if self.packet_queue.len() < MAX_QUEUE_DEPTH {
-            // Drop if too many are already in queue
+            // Drop if too many are already in queue: it is older than all of them
             self.packet_queue.push_front(packet);
         }
     }
@@ -989,6 +990,63 @@ mod tests {
             Ok(Packet::HandshakeInit(_))
         ));
         assert_eq!(my_tun.packet_queue.len(), 1);
+    }
+
+    /// An IP packet that can be told apart from others by its last bytes.
+    fn numbered_packet(id: u16) -> Vec<u8> {
+        let mut packet = create_ipv4_udp_packet();
+        let at = packet.len() - 2;
+        packet[at..].copy_from_slice(&id.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn full_queue_drops_the_oldest_packets() {
+        const EXTRA: usize = 10;
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let mut dst = vec![0u8; 2048];
+        let init = create_handshake_init(&mut my_tun);
+        for id in 0..MAX_QUEUE_DEPTH + EXTRA {
+            let result = my_tun.encapsulate(&numbered_packet(id as u16), &mut dst);
+            assert!(matches!(result, TunnResult::Done));
+        }
+        assert_eq!(my_tun.packet_queue.len(), MAX_QUEUE_DEPTH);
+
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        let mut out = vec![0u8; 2048];
+        for id in EXTRA..MAX_QUEUE_DEPTH + EXTRA {
+            let TunnResult::WriteToNetwork(msg) = my_tun.decapsulate(None, &[], &mut dst) else {
+                panic!("packet {id} is missing");
+            };
+            match their_tun.decapsulate(None, msg, &mut out) {
+                TunnResult::WriteToTunnelV4(p, _) => assert_eq!(p, numbered_packet(id as u16)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(matches!(
+            my_tun.decapsulate(None, &[], &mut dst),
+            TunnResult::Done
+        ));
+    }
+
+    /// A packet that couldn't be sent goes back to its place, unless the queue filled up.
+    #[test]
+    fn requeued_packet_does_not_push_out_newer_ones() {
+        let (mut my_tun, _) = create_two_tuns();
+        for id in 1..MAX_QUEUE_DEPTH {
+            my_tun.queue_packet(&numbered_packet(id as u16));
+        }
+        my_tun.requeue_packet(numbered_packet(0));
+        let ids = |tun: &Tunn| -> Vec<u16> {
+            let id = |p: &Vec<u8>| u16::from_be_bytes([p[p.len() - 2], p[p.len() - 1]]);
+            tun.packet_queue.iter().map(id).collect()
+        };
+        let all: Vec<u16> = (0..MAX_QUEUE_DEPTH as u16).collect();
+        assert_eq!(ids(&my_tun), all);
+        my_tun.requeue_packet(numbered_packet(999));
+        assert_eq!(ids(&my_tun), all);
     }
 
     #[test]
