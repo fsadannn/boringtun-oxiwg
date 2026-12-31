@@ -4,7 +4,6 @@
 use super::errors::WireGuardError;
 use crate::noise::session::REKEY_AFTER_MESSAGES;
 use crate::noise::{Tunn, TunnResult, N_SESSIONS};
-use std::mem;
 use std::ops::{Index, IndexMut};
 
 use std::time::Duration;
@@ -59,12 +58,15 @@ pub struct Timers {
     time_started: Instant,
     timers: [Duration; TimerName::Top as usize],
     pub(super) session_timers: [Duration; super::N_SESSIONS],
-    /// Did we receive data without sending anything back?
-    want_keepalive: bool,
-    /// Did we send data without hearing back?
-    want_handshake: bool,
+    /// When we received data that nothing we sent has answered yet
+    want_keepalive: Option<Duration>,
+    /// When we sent data that nothing we received has answered yet
+    want_handshake: Option<Duration>,
+    /// Start a handshake at the next timer call, unless there is another one before
+    pub(super) handshake_due: bool,
     persistent_keepalive: usize,
-    last_persistent_keepalive: Option<Duration>,
+    /// Whether TimeLastPacketSent means anything yet
+    has_sent: bool,
     /// Should this timer call reset rr function (if not a shared rr instance)
     pub(super) should_reset_rr: bool,
 }
@@ -78,8 +80,9 @@ impl Timers {
             session_timers: Default::default(),
             want_keepalive: Default::default(),
             want_handshake: Default::default(),
+            handshake_due: false,
             persistent_keepalive: usize::from(persistent_keepalive.unwrap_or(0)),
-            last_persistent_keepalive: None,
+            has_sent: false,
             should_reset_rr: reset_rr,
         }
     }
@@ -105,9 +108,19 @@ impl Timers {
         for t in &mut self.timers[..] {
             *t = now;
         }
-        self.want_handshake = false;
-        self.want_keepalive = false;
-        self.last_persistent_keepalive = Some(now);
+        self.want_handshake = None;
+        self.handshake_due = false;
+        self.want_keepalive = None;
+        self.has_sent = true;
+    }
+
+    /// Whether the persistent keepalive has to be sent: its interval went by without sending
+    /// anything, or nothing was sent ever. What we receive doesn't count, because some NATs only
+    /// keep a mapping alive for outgoing packets.
+    fn persistent_keepalive_due(&self, now: Duration) -> bool {
+        let interval = Duration::from_secs(self.persistent_keepalive as _);
+        self.persistent_keepalive > 0
+            && (!self.has_sent || now.saturating_sub(self[TimeLastPacketSent]) >= interval)
     }
 }
 
@@ -128,12 +141,29 @@ impl Tunn {
     pub(super) fn timer_tick(&mut self, timer_name: TimerName) {
         match timer_name {
             TimeLastPacketReceived => {
-                self.timers.want_keepalive = true;
-                self.timers.want_handshake = false;
+                self.timers.want_handshake = None;
             }
             TimeLastPacketSent => {
-                self.timers.want_handshake = true;
-                self.timers.want_keepalive = false;
+                self.timers.want_keepalive = None;
+                self.timers.has_sent = true;
+            }
+            TimeLastHandshakeStarted | TimeSessionEstablished => {
+                self.timers.handshake_due = false;
+            }
+            // A wait starts at its first packet and later ones don't extend it. The clock is read
+            // here because the last timer call may be long ago (a phone that was asleep), and a
+            // wait counted from there would be over at once.
+            TimeLastDataPacketSent if self.timers.want_handshake.is_none() => {
+                self.timers.refresh();
+                let now = self.timers[TimeCurrent];
+                self.timers.want_handshake = Some(now);
+                self.timers[TimeLastPacketSent] = now;
+            }
+            TimeLastDataPacketReceived if self.timers.want_keepalive.is_none() => {
+                self.timers.refresh();
+                let now = self.timers[TimeCurrent];
+                self.timers.want_keepalive = Some(now);
+                self.timers[TimeLastPacketReceived] = now;
             }
             _ => {}
         }
@@ -145,11 +175,10 @@ impl Tunn {
     pub(super) fn timer_tick_session_established(
         &mut self,
         is_initiator: bool,
-        session_idx: usize,
+        session_slot: usize,
     ) {
         self.timer_tick(TimeSessionEstablished);
-        self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] =
-            self.timers[TimeCurrent];
+        self.timers.session_timers[session_slot] = self.timers[TimeCurrent];
         self.timers.is_initiator = is_initiator;
     }
 
@@ -197,26 +226,23 @@ impl Tunn {
         self.timers[TimeCurrent] = now;
 
         self.update_session_timers(now);
+        self.handshake.drop_stale_previous();
 
         // Load timers only once:
         let session_established = self.timers[TimeSessionEstablished];
         let handshake_started = self.timers[TimeLastHandshakeStarted];
-        let aut_packet_received = self.timers[TimeLastPacketReceived];
-        let aut_packet_sent = self.timers[TimeLastPacketSent];
         let data_packet_received = self.timers[TimeLastDataPacketReceived];
         let data_packet_sent = self.timers[TimeLastDataPacketSent];
-        let persistent_keepalive = self.timers.persistent_keepalive;
+        let waited = |since: Option<Duration>, limit: Duration| {
+            since.is_some_and(|since| now.saturating_sub(since) >= limit)
+        };
 
         {
             if self.handshake.is_expired() {
                 // Giving up on a handshake doesn't stop the persistent
                 // keepalive: when it is next due it starts a new round of attempts, so
                 // the tunnel recovers without waiting for a packet to send.
-                if persistent_keepalive > 0
-                    && self.timers.last_persistent_keepalive.is_none_or(|last| {
-                        now - last >= Duration::from_secs(persistent_keepalive as _)
-                    })
-                {
+                if self.timers.persistent_keepalive_due(now) {
                     tracing::debug!("HANDSHAKE(PERSISTENT_KEEPALIVE)");
                     return self.format_handshake_initiation(dst, false);
                 }
@@ -273,15 +299,20 @@ impl Tunn {
                     handshake_initiation_required = true;
                 }
 
+                if self.timers.handshake_due {
+                    tracing::debug!("HANDSHAKE(sessions dropped)");
+                    handshake_initiation_required = true;
+                }
+
                 if self.timers.is_initiator() {
                     // After sending a packet, if the sender was the original initiator
                     // of the handshake and if the current session key is REKEY_AFTER_TIME
                     // ms old, we initiate a new handshake. If the sender was the original
                     // responder of the handshake, it does not re-initiate a new handshake
                     // after REKEY_AFTER_TIME ms like the original initiator does.
-                    if session_established < data_packet_sent
-                        && now - session_established >= REKEY_AFTER_TIME
-                    {
+                    // The age is the one at the time of the packet: data sent early in the
+                    // session is no reason to renew it once the tunnel is idle.
+                    if data_packet_sent.saturating_sub(session_established) >= REKEY_AFTER_TIME {
                         tracing::debug!("HANDSHAKE(REKEY_AFTER_TIME (on send))");
                         handshake_initiation_required = true;
                     }
@@ -290,9 +321,8 @@ impl Tunn {
                     // of the handshake and if the current session key is REJECT_AFTER_TIME
                     // - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT ms old, we initiate a new
                     // handshake.
-                    if session_established < data_packet_received
-                        && now - session_established
-                            >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
+                    if data_packet_received.saturating_sub(session_established)
+                        >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
                     {
                         tracing::warn!(
                             "HANDSHAKE(REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - \
@@ -306,10 +336,11 @@ impl Tunn {
                 // If we have sent a packet to a given peer but have not received a
                 // packet after from that peer for (KEEPALIVE + REKEY_TIMEOUT) ms,
                 // we initiate a new handshake.
-                if data_packet_sent > aut_packet_received
-                    && now - aut_packet_received >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT
-                    && mem::replace(&mut self.timers.want_handshake, false)
-                {
+                if waited(
+                    self.timers.want_handshake,
+                    KEEPALIVE_TIMEOUT + REKEY_TIMEOUT,
+                ) {
+                    self.timers.want_handshake = None;
                     tracing::warn!("HANDSHAKE(KEEPALIVE + REKEY_TIMEOUT)");
                     handshake_initiation_required = true;
                 }
@@ -317,23 +348,27 @@ impl Tunn {
                 if !handshake_initiation_required {
                     // If a packet has been received from a given peer, but we have not sent one back
                     // to the given peer in KEEPALIVE ms, we send an empty packet.
-                    if data_packet_received > aut_packet_sent
-                        && now - aut_packet_sent >= KEEPALIVE_TIMEOUT
-                        && mem::replace(&mut self.timers.want_keepalive, false)
-                    {
+                    if waited(self.timers.want_keepalive, KEEPALIVE_TIMEOUT) {
+                        self.timers.want_keepalive = None;
                         tracing::debug!("KEEPALIVE(KEEPALIVE_TIMEOUT)");
                         keepalive_required = true;
                     }
 
                     // Persistent KEEPALIVE
-                    if persistent_keepalive > 0
-                        && self.timers.last_persistent_keepalive.is_none_or(|last| {
-                            now - last >= Duration::from_secs(persistent_keepalive as _)
-                        })
-                    {
+                    if self.timers.persistent_keepalive_due(now) {
                         tracing::debug!("KEEPALIVE(PERSISTENT_KEEPALIVE)");
-                        self.timers.last_persistent_keepalive = Some(now);
                         keepalive_required = true;
+                    }
+
+                    // A keepalive is a packet too, so REKEY_AFTER_TIME applies to it: an idle
+                    // tunnel gets a new session before the old one is of no use. The handshake
+                    // takes the keepalive's place, and ends with one.
+                    if keepalive_required
+                        && self.timers.is_initiator()
+                        && now - session_established >= REKEY_AFTER_TIME
+                    {
+                        tracing::debug!("HANDSHAKE(REKEY_AFTER_TIME (on keepalive))");
+                        handshake_initiation_required = true;
                     }
                 }
             }

@@ -5,12 +5,16 @@ pub mod errors;
 pub mod handshake;
 pub mod rate_limiter;
 
+mod index_table;
 mod parallel;
 #[cfg(test)]
 mod security_tests;
 mod session;
+#[cfg(all(test, feature = "mock-instant"))]
+mod timer_tests;
 mod timers;
 
+pub use index_table::IndexTable;
 pub use session::Session;
 
 use crate::noise::errors::WireGuardError;
@@ -66,10 +70,12 @@ impl<'a> From<WireGuardError> for TunnResult<'a> {
 pub struct Tunn {
     /// The handshake currently in progress
     handshake: handshake::Handshake,
-    /// The N_SESSIONS most recent sessions, index is session id modulo N_SESSIONS
+    /// The N_SESSIONS most recent sessions. Their identifiers don't say where each one is
     sessions: [Option<Arc<session::Session>>; N_SESSIONS],
-    /// Index of most recently used session
+    /// Place in `sessions` of the most recently used session
     current: usize,
+    /// Place in `sessions` of the last one stored
+    newest: usize,
     /// Queue to store blocked packets
     packet_queue: VecDeque<Vec<u8>>,
     /// Keeps tabs on the expiring timers
@@ -211,6 +217,9 @@ impl Tunn {
     }
 
     /// Create a new tunnel using own private key and the peer public key
+    ///
+    /// `index` is the peer's number, the one an [`IndexTable`] gives for the identifiers of this
+    /// tunnel (see [`Tunn::with_index_table`]). It is not sent to the peer.
     pub fn new(
         static_private: x25519::StaticSecret,
         peer_static_public: x25519::PublicKey,
@@ -226,11 +235,12 @@ impl Tunn {
                 static_private,
                 static_public,
                 peer_static_public,
-                index << 8,
+                index,
                 preshared_key,
             ),
             sessions: Default::default(),
             current: Default::default(),
+            newest: Default::default(),
             tx_bytes: Default::default(),
             rx_bytes: Default::default(),
 
@@ -386,26 +396,19 @@ impl Tunn {
 
         self.handshake.check_peer_key()?;
 
-        let (packet, session) = {
-            // The peer hasn't confirmed the new session yet, and may never do: keep the current one.
-            let busy = self.sessions[self.current % N_SESSIONS]
-                .as_ref()
-                .map(|s| s.index());
-            self.handshake
-                .receive_handshake_initialization(p, dst, busy)?
-        };
+        let (packet, session) = self.handshake.receive_handshake_initialization(p, dst)?;
 
         // The session's age counts from now, not from the last timer call
         self.timers.refresh();
 
         // Store new session in ring buffer
-        let index = session.local_index();
+        let index = session.index();
         session.set_mtu(self.mtu);
-        self.sessions[index % N_SESSIONS] = Some(Arc::new(session));
+        let slot = self.store_session(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
         self.timer_tick(TimerName::TimeLastPacketSent);
-        self.timer_tick_session_established(false, index); // New session established, we are not the initiator
+        self.timer_tick_session_established(false, slot); // New session established, we are not the initiator
 
         tracing::debug!(message = "Sending handshake_response", local_idx = index);
 
@@ -434,14 +437,13 @@ impl Tunn {
         self.timers.refresh();
 
         // Store new session in ring buffer
-        let l_idx = session.local_index();
-        let index = l_idx % N_SESSIONS;
         session.set_mtu(self.mtu);
-        self.sessions[index] = Some(Arc::new(session));
+        let slot = self.store_session(session);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
-        self.timer_tick_session_established(true, index); // New session established, we are the initiator
-        self.set_current_session(l_idx);
+        self.timer_tick(TimerName::TimeLastPacketSent); // The keepalive below
+        self.timer_tick_session_established(true, slot); // New session established, we are the initiator
+        self.set_current_session(slot);
 
         tracing::debug!("Sending keepalive");
 
@@ -467,7 +469,32 @@ impl Tunn {
         Ok(TunnResult::Done)
     }
 
-    /// Update the index of the currently used session, if needed
+    /// Stores a new session in the place after the last one stored, over the oldest, and returns
+    /// that place. Never in the current one's: the peer hasn't confirmed the new session yet, and
+    /// may never do. Not even if the current one is gone, or the new one would start being used.
+    fn store_session(&mut self, session: Session) -> usize {
+        let mut slot = (self.newest + 1) % N_SESSIONS;
+        if slot == self.current {
+            slot = (slot + 1) % N_SESSIONS;
+        }
+        self.sessions[slot] = Some(Arc::new(session));
+        self.newest = slot;
+        slot
+    }
+
+    /// Where the session with this identifier is, if we still have it.
+    fn session_slot(&self, index: u32) -> Option<usize> {
+        let is_it = |slot: &usize| {
+            let session = self.sessions[*slot].as_ref();
+            session.is_some_and(|s| s.index() == index)
+        };
+        // Nearly always the current one
+        Some(self.current)
+            .filter(is_it)
+            .or_else(|| (0..N_SESSIONS).find(is_it))
+    }
+
+    /// Update the place of the currently used session, if needed
     fn set_current_session(&mut self, new_idx: usize) {
         let cur_idx = self.current;
         if cur_idx == new_idx {
@@ -489,20 +516,21 @@ impl Tunn {
         packet: PacketData,
         dst: &'a mut [u8],
     ) -> Result<TunnResult<'a>, WireGuardError> {
-        let r_idx = packet.receiver_idx as usize;
-        let idx = r_idx % N_SESSIONS;
+        let r_idx = packet.receiver_idx;
 
-        // Get the (probably) right session
-        let len = {
-            let session = self.sessions[idx].as_ref().filter(|s| !s.is_expired());
-            let session = session.ok_or_else(|| {
+        // Get the right session
+        let (slot, len) = {
+            let slot = self.session_slot(r_idx);
+            let session = slot.and_then(|slot| Some((slot, self.sessions[slot].as_ref()?)));
+            let session = session.filter(|(_, s)| !s.is_expired());
+            let (slot, session) = session.ok_or_else(|| {
                 tracing::trace!(message = "No current session available", remote_idx = r_idx);
                 WireGuardError::NoCurrentSession
             })?;
-            session.receive_packet_data(packet, dst)?.len()
+            (slot, session.receive_packet_data(packet, dst)?.len())
         };
 
-        self.set_current_session(r_idx);
+        self.set_current_session(slot);
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
 
@@ -592,16 +620,17 @@ impl Tunn {
 
     /// Push packet to the back of the queue
     fn queue_packet(&mut self, packet: &[u8]) {
-        if self.packet_queue.len() < MAX_QUEUE_DEPTH {
-            // Drop if too many are already in queue
-            self.packet_queue.push_back(packet.to_vec());
+        if self.packet_queue.len() >= MAX_QUEUE_DEPTH {
+            // Make room: the packet that waited longest is the least likely to be of use still
+            self.packet_queue.pop_front();
         }
+        self.packet_queue.push_back(packet.to_vec());
     }
 
     /// Push packet to the front of the queue
     fn requeue_packet(&mut self, packet: Vec<u8>) {
         if self.packet_queue.len() < MAX_QUEUE_DEPTH {
-            // Drop if too many are already in queue
+            // Drop if too many are already in queue: it is older than all of them
             self.packet_queue.push_front(packet);
         }
     }
@@ -986,6 +1015,63 @@ mod tests {
             Ok(Packet::HandshakeInit(_))
         ));
         assert_eq!(my_tun.packet_queue.len(), 1);
+    }
+
+    /// An IP packet that can be told apart from others by its last bytes.
+    fn numbered_packet(id: u16) -> Vec<u8> {
+        let mut packet = create_ipv4_udp_packet();
+        let at = packet.len() - 2;
+        packet[at..].copy_from_slice(&id.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn full_queue_drops_the_oldest_packets() {
+        const EXTRA: usize = 10;
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let mut dst = vec![0u8; 2048];
+        let init = create_handshake_init(&mut my_tun);
+        for id in 0..MAX_QUEUE_DEPTH + EXTRA {
+            let result = my_tun.encapsulate(&numbered_packet(id as u16), &mut dst);
+            assert!(matches!(result, TunnResult::Done));
+        }
+        assert_eq!(my_tun.packet_queue.len(), MAX_QUEUE_DEPTH);
+
+        let resp = create_handshake_response(&mut their_tun, &init);
+        let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+        parse_keepalive(&mut their_tun, &keepalive);
+        let mut out = vec![0u8; 2048];
+        for id in EXTRA..MAX_QUEUE_DEPTH + EXTRA {
+            let TunnResult::WriteToNetwork(msg) = my_tun.decapsulate(None, &[], &mut dst) else {
+                panic!("packet {id} is missing");
+            };
+            match their_tun.decapsulate(None, msg, &mut out) {
+                TunnResult::WriteToTunnelV4(p, _) => assert_eq!(p, numbered_packet(id as u16)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(matches!(
+            my_tun.decapsulate(None, &[], &mut dst),
+            TunnResult::Done
+        ));
+    }
+
+    /// A packet that couldn't be sent goes back to its place, unless the queue filled up.
+    #[test]
+    fn requeued_packet_does_not_push_out_newer_ones() {
+        let (mut my_tun, _) = create_two_tuns();
+        for id in 1..MAX_QUEUE_DEPTH {
+            my_tun.queue_packet(&numbered_packet(id as u16));
+        }
+        my_tun.requeue_packet(numbered_packet(0));
+        let ids = |tun: &Tunn| -> Vec<u16> {
+            let id = |p: &Vec<u8>| u16::from_be_bytes([p[p.len() - 2], p[p.len() - 1]]);
+            tun.packet_queue.iter().map(id).collect()
+        };
+        let all: Vec<u16> = (0..MAX_QUEUE_DEPTH as u16).collect();
+        assert_eq!(ids(&my_tun), all);
+        my_tun.requeue_packet(numbered_packet(999));
+        assert_eq!(ids(&my_tun), all);
     }
 
     #[test]
