@@ -9,6 +9,8 @@ mod parallel;
 #[cfg(test)]
 mod security_tests;
 mod session;
+#[cfg(all(test, feature = "mock-instant"))]
+mod timer_tests;
 mod timers;
 
 pub use session::Session;
@@ -440,6 +442,7 @@ impl Tunn {
         self.sessions[index] = Some(Arc::new(session));
 
         self.timer_tick(TimerName::TimeLastPacketReceived);
+        self.timer_tick(TimerName::TimeLastPacketSent); // The keepalive below
         self.timer_tick_session_established(true, index); // New session established, we are the initiator
         self.set_current_session(l_idx);
 
