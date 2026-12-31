@@ -3,6 +3,7 @@
 
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
+use crate::noise::index_table::{IndexTable, LocalIndex};
 use crate::noise::session::Session;
 use crate::noise::timers::{MAX_JITTER_MS, RESPONSE_TIMEOUT};
 #[cfg(not(feature = "mock-instant"))]
@@ -14,6 +15,7 @@ use blake2::{Blake2s256, Blake2sMac, Digest};
 use chacha20poly1305::XChaCha20Poly1305;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use std::convert::TryInto;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -295,7 +297,7 @@ impl std::fmt::Debug for NoiseParams {
 }
 
 struct HandshakeInitSentState {
-    local_index: u32,
+    local_index: Arc<LocalIndex>,
     hash: [u8; KEY_LEN],
     chaining_key: [u8; KEY_LEN],
     ephemeral_private: x25519::ReusableSecret,
@@ -346,8 +348,10 @@ enum HandshakeState {
 
 pub struct Handshake {
     params: NoiseParams,
-    /// Index of the next session
-    next_index: u32,
+    /// Where the identifiers of our messages come from
+    index_table: Arc<IndexTable>,
+    /// The number of this tunnel in `index_table`
+    peer_number: u32,
     /// Allow to have two outgoing handshakes in flight, because sometimes we may receive a delayed response to a handshake with bad networks
     previous: HandshakeState,
     /// Current handshake state
@@ -480,7 +484,7 @@ impl Handshake {
         static_private: x25519::StaticSecret,
         static_public: x25519::PublicKey,
         peer_static_public: x25519::PublicKey,
-        global_idx: u32,
+        peer_number: u32,
         preshared_key: Option<[u8; 32]>,
     ) -> Handshake {
         let params = NoiseParams::new(
@@ -492,7 +496,8 @@ impl Handshake {
 
         Handshake {
             params,
-            next_index: global_idx,
+            index_table: Arc::new(IndexTable::new()),
+            peer_number,
             previous: HandshakeState::None,
             state: HandshakeState::None,
             last_handshake_timestamp: Tai64N::zero(),
@@ -547,22 +552,34 @@ impl Handshake {
         self.cookies.write_cookie = None;
     }
 
-    // The index used is 24 bits for peer index, allowing for 16M active peers per server and 8 bits for cyclic session index
-    // `busy` is an index whose place in the ring of sessions must not be taken
-    fn inc_index_avoiding(&mut self, busy: Option<u32>) -> u32 {
-        let index = self.inc_index();
-        let slot = |i: u32| i as usize % super::N_SESSIONS;
-        match busy {
-            Some(busy) if slot(busy) == slot(index) => self.inc_index(),
-            _ => index,
+    /// Takes identifiers from another table from now on and drops the handshakes in flight, whose
+    /// identifiers are in the old one. Returns whether there were any, or `None` if it already is
+    /// the table in use.
+    pub(super) fn set_index_table(&mut self, table: Arc<IndexTable>) -> Option<bool> {
+        if Arc::ptr_eq(&self.index_table, &table) {
+            return None;
         }
+        self.index_table = table;
+        let mut any = false;
+        for state in [&mut self.previous, &mut self.state] {
+            if matches!(state, HandshakeState::InitSent(_)) {
+                *state = HandshakeState::None;
+                any = true;
+            }
+        }
+        // No cookie reply for a message sent before can find its way here any more.
+        self.cookies.last_mac1 = None;
+        Some(any)
     }
 
-    fn inc_index(&mut self) -> u32 {
-        let index = self.next_index;
-        let idx8 = index as u8;
-        self.next_index = (index & !0xff) | u32::from(idx8.wrapping_add(1));
-        self.next_index
+    /// Drops the previous attempt once its response would be refused for being late, which frees
+    /// its identifier.
+    pub(super) fn drop_stale_previous(&mut self) {
+        if let HandshakeState::InitSent(s) = &self.previous {
+            if s.time_sent.elapsed() > RESPONSE_TIMEOUT {
+                self.previous = HandshakeState::None;
+            }
+        }
     }
 
     pub(crate) fn set_static_private(
@@ -583,7 +600,6 @@ impl Handshake {
         &mut self,
         packet: HandshakeInit,
         dst: &'a mut [u8],
-        busy_index: Option<u32>,
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
         // Checked before anything changes: failing halfway would leave a handshake in progress
         // that nothing retries.
@@ -673,7 +689,7 @@ impl Handshake {
             },
         );
 
-        self.format_handshake_response(dst, busy_index)
+        self.format_handshake_response(dst)
     }
 
     pub(super) fn receive_handshake_response(
@@ -682,8 +698,12 @@ impl Handshake {
     ) -> Result<Session, WireGuardError> {
         // Check if there is a handshake awaiting a response and return the correct one
         let (state, is_previous) = match (&self.state, &self.previous) {
-            (HandshakeState::InitSent(s), _) if s.local_index == packet.receiver_idx => (s, false),
-            (_, HandshakeState::InitSent(s)) if s.local_index == packet.receiver_idx => (s, true),
+            (HandshakeState::InitSent(s), _) if s.local_index.id() == packet.receiver_idx => {
+                (s, false)
+            }
+            (_, HandshakeState::InitSent(s)) if s.local_index.id() == packet.receiver_idx => {
+                (s, true)
+            }
             _ => return Err(WireGuardError::UnexpectedPacket),
         };
 
@@ -695,7 +715,7 @@ impl Handshake {
         }
 
         let peer_index = packet.sender_idx;
-        let local_index = state.local_index;
+        let local_index = Arc::clone(&state.local_index);
 
         let unencrypted_ephemeral = x25519::PublicKey::from(*packet.unencrypted_ephemeral);
         // msg.unencrypted_ephemeral = DH_PUBKEY(responder.ephemeral_private)
@@ -760,7 +780,12 @@ impl Handshake {
         } else {
             self.state = HandshakeState::None;
         }
-        Ok(Session::new(local_index, peer_index, temp3, temp2))
+        Ok(Session::with_registered_index(
+            local_index,
+            peer_index,
+            temp3,
+            temp2,
+        ))
     }
 
     pub(super) fn receive_cookie_reply(
@@ -841,7 +866,8 @@ impl Handshake {
         let (encrypted_static, rest) = rest.split_at_mut(32 + 16);
         let (encrypted_timestamp, _) = rest.split_at_mut(12 + 16);
 
-        let local_index = self.inc_index();
+        let local_index = self.index_table.allocate(self.peer_number);
+        let local_id = local_index.id();
 
         // initiator.chaining_key = HASH(CONSTRUCTION)
         let mut chaining_key = INITIAL_CHAIN_KEY;
@@ -854,7 +880,7 @@ impl Handshake {
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&super::HANDSHAKE_INIT.to_le_bytes());
         // msg.sender_index = little_endian(initiator.sender_index)
-        sender_index.copy_from_slice(&local_index.to_le_bytes());
+        sender_index.copy_from_slice(&local_id.to_le_bytes());
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
         unencrypted_ephemeral
             .copy_from_slice(x25519::PublicKey::from(&ephemeral_private).as_bytes());
@@ -908,13 +934,12 @@ impl Handshake {
             }),
         );
 
-        self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_INIT_SZ])
+        self.append_mac1_and_mac2(local_id, &mut dst[..super::HANDSHAKE_INIT_SZ])
     }
 
     fn format_handshake_response<'a>(
         &mut self,
         dst: &'a mut [u8],
-        busy_index: Option<u32>,
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
         if dst.len() < super::HANDSHAKE_RESP_SZ {
             return Err(WireGuardError::DestinationBufferTooSmall);
@@ -941,12 +966,12 @@ impl Handshake {
 
         // responder.ephemeral_private = DH_GENERATE()
         let ephemeral_private = x25519::ReusableSecret::random();
-        let local_index = self.inc_index_avoiding(busy_index);
+        let local_index = self.index_table.allocate(self.peer_number);
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&super::HANDSHAKE_RESP.to_le_bytes());
         // msg.sender_index = little_endian(responder.sender_index)
-        sender_index.copy_from_slice(&local_index.to_le_bytes());
+        sender_index.copy_from_slice(&local_index.id().to_le_bytes());
         // msg.receiver_index = little_endian(initiator.sender_index)
         receiver_index.copy_from_slice(&peer_index.to_le_bytes());
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
@@ -1000,9 +1025,13 @@ impl Handshake {
         let temp2 = b2s_hmac(&temp1, &[0x01]);
         let temp3 = b2s_hmac2(&temp1, &temp2, &[0x02]);
 
-        let dst = self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_RESP_SZ])?;
+        let dst =
+            self.append_mac1_and_mac2(local_index.id(), &mut dst[..super::HANDSHAKE_RESP_SZ])?;
 
-        Ok((dst, Session::new(local_index, peer_index, temp2, temp3)))
+        Ok((
+            dst,
+            Session::with_registered_index(local_index, peer_index, temp2, temp3),
+        ))
     }
 }
 
@@ -1279,7 +1308,6 @@ mod tests {
             match handshake.receive_handshake_initialization(
                 handshake_init(&point, &encrypted_static, &encrypted_timestamp),
                 &mut response,
-                None,
             ) {
                 Err(WireGuardError::InvalidPublicKey) => (),
                 other => panic!(
@@ -1303,7 +1331,9 @@ mod tests {
             .format_handshake_initiation(&mut initiation)
             .expect("the handshake initiation should be formatted");
         let (local_index, hash, chaining_key) = match &handshake.state {
-            HandshakeState::InitSent(state) => (state.local_index, state.hash, state.chaining_key),
+            HandshakeState::InitSent(state) => {
+                (state.local_index.id(), state.hash, state.chaining_key)
+            }
             _ => panic!("expected a handshake waiting for a response"),
         };
 

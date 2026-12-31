@@ -14,6 +14,8 @@
 //!   `Session::open`, then `note_received` once per batch; everything else (and data packets
 //!   with no session) goes to `Tunn::decapsulate`.
 //!
+//! With several tunnels on one socket, a shared `IndexTable` tells which one a packet is for.
+//!
 //! Get the session again for each batch instead of keeping it: the tunnel replaces it after
 //! every handshake.
 
@@ -38,10 +40,7 @@ impl Tunn {
 
     /// The session a data packet with this `receiver_idx` belongs to, if we still have it.
     pub fn receiving_session(&self, receiver_idx: u32) -> Option<Arc<Session>> {
-        self.sessions[receiver_idx as usize % N_SESSIONS]
-            .as_ref()
-            .filter(|s| s.index() == receiver_idx)
-            .cloned()
+        self.sessions[self.session_slot(receiver_idx)?].clone()
     }
 
     /// Records a batch of packets sent with `Session::seal`.
@@ -62,10 +61,9 @@ impl Tunn {
     /// `data_bytes` is the total length of the IP packets returned (0 if the batch held only
     /// keepalives). Call it only if at least one packet was opened successfully.
     pub fn note_received(&mut self, session_index: u32, data_bytes: usize) {
-        // The session may have expired or been replaced while its packets were being decrypted;
-        // its place in the ring is then empty or belongs to another one.
-        if self.receiving_session(session_index).is_some() {
-            self.set_current_session(session_index as usize);
+        // The session may have expired or been replaced while its packets were being decrypted.
+        if let Some(slot) = self.session_slot(session_index) {
+            self.set_current_session(slot);
         }
         self.timer_tick(TimerName::TimeLastPacketReceived);
         if data_bytes > 0 {

@@ -165,7 +165,8 @@ fn note_received_for_a_gone_session_keeps_the_current_one() {
     let current = a.sending_session().unwrap().index();
     assert_ne!(old, current);
 
-    a.sessions[old as usize % N_SESSIONS] = None;
+    let slot = a.session_slot(old).unwrap();
+    a.sessions[slot] = None;
     a.note_received(old, 100);
     assert_eq!(a.sending_session().map(|s| s.index()), Some(current));
     assert!(carries(&mut a, &mut b));
@@ -179,15 +180,14 @@ fn unconfirmed_session_does_not_replace_the_current_one() {
     let mut buf = vec![0u8; 2048];
     for used in 0..2 * N_SESSIONS {
         handshake(&mut a, &mut b);
-        for _ in 0..used {
-            // B's own attempts, lost on the way: each uses up one session index.
-            let _ = network(b.format_handshake_initiation(&mut buf, true));
+        for _ in 0..=used {
+            // Each one takes up a place in the ring of sessions.
+            next_timestamp();
+            let init = network(a.format_handshake_initiation(&mut buf, true));
+            let _lost = network(b.decapsulate(None, &init, &mut buf));
         }
-        next_timestamp();
-        let init = network(a.format_handshake_initiation(&mut buf, true));
-        let _lost = network(b.decapsulate(None, &init, &mut buf));
-        assert!(carries(&mut a, &mut b), "{used} indexes used");
-        assert!(carries(&mut b, &mut a), "{used} indexes used");
+        assert!(carries(&mut a, &mut b), "{used} places used");
+        assert!(carries(&mut b, &mut a), "{used} places used");
     }
 }
 

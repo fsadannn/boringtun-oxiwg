@@ -3,9 +3,11 @@
 
 use super::PacketData;
 use crate::noise::errors::WireGuardError;
+use crate::noise::index_table::LocalIndex;
 use parking_lot::Mutex;
 use portable_atomic::{AtomicU64, AtomicUsize, Ordering};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use std::sync::Arc;
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::Instant;
@@ -20,6 +22,8 @@ use crate::sleepyinstant::Instant;
 /// once with [`Session::seal`] and [`Session::open`].
 pub struct Session {
     pub(crate) receiving_index: u32,
+    /// Keeps `receiving_index` registered, so nobody else gets it while this session exists.
+    _registration: Option<Arc<LocalIndex>>,
     sending_index: u32,
     receiver: LessSafeKey,
     sender: LessSafeKey,
@@ -199,6 +203,7 @@ impl Session {
     ) -> Session {
         Session {
             receiving_index: local_index,
+            _registration: None,
             sending_index: peer_index,
             receiver: LessSafeKey::new(
                 UnboundKey::new(&CHACHA20_POLY1305, &receiving_key).unwrap(),
@@ -211,8 +216,17 @@ impl Session {
         }
     }
 
-    pub(super) fn local_index(&self) -> usize {
-        self.receiving_index as usize
+    /// A session that keeps its identifier registered for as long as it exists.
+    pub(super) fn with_registered_index(
+        index: Arc<LocalIndex>,
+        peer_index: u32,
+        receiving_key: [u8; 32],
+        sending_key: [u8; 32],
+    ) -> Session {
+        Session {
+            _registration: Some(index.clone()),
+            ..Session::new(index.id(), peer_index, receiving_key, sending_key)
+        }
     }
 
     /// Returns true if receiving counter is good to use

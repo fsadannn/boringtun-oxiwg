@@ -62,6 +62,8 @@ pub struct Timers {
     want_keepalive: Option<Duration>,
     /// When we sent data that nothing we received has answered yet
     want_handshake: Option<Duration>,
+    /// Start a handshake at the next timer call, unless there is another one before
+    pub(super) handshake_due: bool,
     persistent_keepalive: usize,
     /// Whether TimeLastPacketSent means anything yet
     has_sent: bool,
@@ -78,6 +80,7 @@ impl Timers {
             session_timers: Default::default(),
             want_keepalive: Default::default(),
             want_handshake: Default::default(),
+            handshake_due: false,
             persistent_keepalive: usize::from(persistent_keepalive.unwrap_or(0)),
             has_sent: false,
             should_reset_rr: reset_rr,
@@ -106,6 +109,7 @@ impl Timers {
             *t = now;
         }
         self.want_handshake = None;
+        self.handshake_due = false;
         self.want_keepalive = None;
         self.has_sent = true;
     }
@@ -143,6 +147,9 @@ impl Tunn {
                 self.timers.want_keepalive = None;
                 self.timers.has_sent = true;
             }
+            TimeLastHandshakeStarted | TimeSessionEstablished => {
+                self.timers.handshake_due = false;
+            }
             // A wait starts at its first packet and later ones don't extend it. The clock is read
             // here because the last timer call may be long ago (a phone that was asleep), and a
             // wait counted from there would be over at once.
@@ -168,11 +175,10 @@ impl Tunn {
     pub(super) fn timer_tick_session_established(
         &mut self,
         is_initiator: bool,
-        session_idx: usize,
+        session_slot: usize,
     ) {
         self.timer_tick(TimeSessionEstablished);
-        self.timers.session_timers[session_idx % crate::noise::N_SESSIONS] =
-            self.timers[TimeCurrent];
+        self.timers.session_timers[session_slot] = self.timers[TimeCurrent];
         self.timers.is_initiator = is_initiator;
     }
 
@@ -220,6 +226,7 @@ impl Tunn {
         self.timers[TimeCurrent] = now;
 
         self.update_session_timers(now);
+        self.handshake.drop_stale_previous();
 
         // Load timers only once:
         let session_established = self.timers[TimeSessionEstablished];
@@ -289,6 +296,11 @@ impl Tunn {
                     .is_some_and(|s| s.sending_counter() >= REKEY_AFTER_MESSAGES)
                 {
                     tracing::debug!("HANDSHAKE(REKEY_AFTER_MESSAGES)");
+                    handshake_initiation_required = true;
+                }
+
+                if self.timers.handshake_due {
+                    tracing::debug!("HANDSHAKE(sessions dropped)");
                     handshake_initiation_required = true;
                 }
 
