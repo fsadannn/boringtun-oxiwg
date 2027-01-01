@@ -5,6 +5,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-oxiwg.6]
+
+Nothing changes on the network.
+
+### Added
+- `Tunn::authentic_messages`: counts what only the peer could have sent, so the owner of the socket
+  knows when a message may change the peer's endpoint
+- `Tunn::unanswered_since`: when the first handshake initiation without an answer was sent. Time
+  asleep doesn't count as waiting
+- public constants for what users of the crate had to copy: `DATA_OVERHEAD_SZ`, `MAX_PADDING`,
+  `HANDSHAKE_INIT_SZ`, `COOKIE_REPLY_SZ`, `REJECT_AFTER_TIME` and `REPLAY_WINDOW`
+
 ## [0.8.0-oxiwg.5]
 
 ### Security

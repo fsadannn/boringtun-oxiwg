@@ -164,14 +164,22 @@ impl World {
             }
         }
         let mut input = msg;
+        let before = self.tuns[to].authentic_messages();
         for _ in 0..600 {
-            match self.tuns[to].decapsulate(FROM, input, &mut dst) {
+            let result = self.tuns[to].decapsulate(FROM, input, &mut dst);
+            let authentic = self.tuns[to].authentic_messages() - before;
+            assert!(authentic <= 1, "one message counted more than once");
+            if authentic == 1 {
+                assert_eq!(self.tuns[to].unanswered_since(), None);
+            }
+            match result {
                 TunnResult::WriteToNetwork(m) => {
                     let m = m.to_vec();
                     self.capture(1 - to, m);
                     input = &[];
                 }
                 TunnResult::WriteToTunnelV4(p, _) | TunnResult::WriteToTunnelV6(p, _) => {
+                    assert_eq!(authentic, 1, "delivered without authentication");
                     let p = p.to_vec();
                     return self.arrived(to, &p);
                 }
@@ -301,7 +309,9 @@ fuzz_target!(|ops: Vec<Op>| {
                 if let Err(TunnResult::WriteToNetwork(c)) = forger.verify_packet(FROM, &m, &mut dst)
                 {
                     let c = c.to_vec();
+                    let before = w.tuns[1 - to].authentic_messages();
                     w.deliver(1 - to, &c, false);
+                    assert_eq!(w.tuns[1 - to].authentic_messages(), before);
                 }
             }
         }

@@ -38,6 +38,7 @@ Fork of [cloudflare/boringtun](https://github.com/cloudflare/boringtun), branche
 - Padding of data packets to 16 bytes, capped by the MTU given to `Tunn::set_mtu` (upstream
   left it as a TODO).
 - `noise/index_table.rs`: random identifiers, and the table that says which tunnel each belongs to.
+- `noise/status.rs`: whether a message really came from the peer, and since when it owes an answer.
 - `noise/security_tests.rs`: one test per problem found in the security review of 2026-12-30.
 - `fuzz/`: two `cargo-fuzz` targets, in a workspace of their own. `tunnel` runs two tunnels over a
   hostile network and checks that nothing is accepted twice, altered or forged, and that they
@@ -84,6 +85,7 @@ has no way to do it).
 | own fixes (not reported upstream) | Security review of 2026-12-30, see `CHANGELOG.md` | 0.8.0-oxiwg.4 |
 | PR #454 (closed there) | `Tunn::handle_verified_packet` is public | 0.8.0-oxiwg.4 |
 | own changes (not reported upstream) | Handshake and keepalive waits start at the packet that causes them; keepalives renew an old session; a full queue drops the oldest packet; random identifiers with `IndexTable` | 0.8.0-oxiwg.5 |
+| own additions (not reported upstream) | `Tunn::authentic_messages`, `Tunn::unanswered_since`, public protocol constants | 0.8.0-oxiwg.6 |
 
 ## Upstream issues looked at
 

@@ -17,7 +17,8 @@ use crate::sleepyinstant::Instant;
 // Some constants, represent time in seconds
 // https://www.wireguard.com/papers/wireguard.pdf#page=14
 pub(crate) const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
-pub(crate) const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
+/// A session is of no use this long after its handshake.
+pub const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
 const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
 pub(crate) const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest random delay added to REKEY_TIMEOUT, in milliseconds
@@ -69,6 +70,11 @@ pub struct Timers {
     has_sent: bool,
     /// Should this timer call reset rr function (if not a shared rr instance)
     pub(super) should_reset_rr: bool,
+    /// See `Tunn::authentic_messages`
+    pub(super) authentic_messages: u64,
+    /// See `Tunn::unanswered_since`. Not the `Instant` of the other timers, which goes on while the
+    /// system is asleep
+    pub(super) unanswered_since: Option<std::time::Instant>,
 }
 
 impl Timers {
@@ -84,6 +90,8 @@ impl Timers {
             persistent_keepalive: usize::from(persistent_keepalive.unwrap_or(0)),
             has_sent: false,
             should_reset_rr: reset_rr,
+            authentic_messages: 0,
+            unanswered_since: None,
         }
     }
 
@@ -142,6 +150,8 @@ impl Tunn {
         match timer_name {
             TimeLastPacketReceived => {
                 self.timers.want_handshake = None;
+                self.timers.authentic_messages += 1;
+                self.timers.unanswered_since = None;
             }
             TimeLastPacketSent => {
                 self.timers.want_keepalive = None;
