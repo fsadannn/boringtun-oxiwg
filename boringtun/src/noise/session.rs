@@ -51,6 +51,8 @@ const DATA_OFFSET: usize = 16;
 const AEAD_SIZE: usize = 16;
 /// Plaintext is padded to a multiple of this, per the WireGuard whitepaper section 5.4.6.
 const PADDING_MULTIPLE: usize = 16;
+/// Most bytes that padding adds to a packet.
+pub const MAX_PADDING: usize = PADDING_MULTIPLE - 1;
 
 /// Length of `packet_len` once padded to a multiple of 16 bytes without going over the MTU,
 /// like wireguard-go's `calculatePaddingSize`. A keepalive (0) stays 0. `mtu` 0 = no padding.
@@ -78,6 +80,8 @@ pub(crate) const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
 const WORD_SIZE: u64 = 64;
 const N_WORDS: u64 = 16; // Suffice to reorder 64*16 = 1024 packets; can be increased at will
 const N_BITS: u64 = WORD_SIZE * N_WORDS;
+/// How many packets late one may arrive and still be accepted.
+pub const REPLAY_WINDOW: usize = N_BITS as usize;
 
 #[derive(Debug, Clone, Default)]
 struct ReceivingKeyCounterValidator {

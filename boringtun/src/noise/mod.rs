@@ -10,12 +10,14 @@ mod parallel;
 #[cfg(test)]
 mod security_tests;
 mod session;
+mod status;
 #[cfg(all(test, feature = "mock-instant"))]
 mod timer_tests;
 mod timers;
 
 pub use index_table::IndexTable;
-pub use session::Session;
+pub use session::{Session, MAX_PADDING, REPLAY_WINDOW};
+pub use timers::REJECT_AFTER_TIME;
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
@@ -105,10 +107,13 @@ const HANDSHAKE_RESP: MessageType = 2;
 const COOKIE_REPLY: MessageType = 3;
 const DATA: MessageType = 4;
 
-const HANDSHAKE_INIT_SZ: usize = 148;
+/// Length of a handshake initiation, the longest message that carries no data.
+pub const HANDSHAKE_INIT_SZ: usize = 148;
 const HANDSHAKE_RESP_SZ: usize = 92;
-const COOKIE_REPLY_SZ: usize = 64;
-const DATA_OVERHEAD_SZ: usize = 32;
+/// Length of a cookie reply.
+pub const COOKIE_REPLY_SZ: usize = 64;
+/// What a data message adds to the packet inside, not counting its padding.
+pub const DATA_OVERHEAD_SZ: usize = 32;
 
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
@@ -575,6 +580,9 @@ impl Tunn {
                     self.timer_tick(TimerName::TimeLastHandshakeStarted);
                 }
                 self.timer_tick(TimerName::TimeLastPacketSent);
+                self.timers
+                    .unanswered_since
+                    .get_or_insert_with(std::time::Instant::now);
                 TunnResult::WriteToNetwork(packet)
             }
             Err(e) => TunnResult::Err(e),
